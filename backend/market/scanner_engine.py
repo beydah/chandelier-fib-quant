@@ -1,339 +1,428 @@
 # ----- HEADER --------------------------------------------------
-
 # File: scanner_engine.py
-# Description: Auto-generated header for structural compliance.
+# Description: Thread-safe market scanner engine with signal deduplication and DB persistence.
 
 # ----- LIBRARY --------------------------------------------------
 
+import concurrent.futures as L_Futures
 import threading as L_Thread
 import time as L_Time
-import concurrent.futures as L_Futures
-
-from backend.market import bybit_service as S_Bybit
-from backend.trade import signal_logic as S_Strategy
-from backend.notification import telegram_service as S_Telegram
-from backend.trade.signal_queue import Signal_Que as S_Signal_Que
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.core import config as M_Bybit
+from backend.core import database as DB
 from backend.logger import log_service as M_Log
+from backend.market import bybit_service as S_Bybit
+from backend.notification import telegram_service as S_Telegram
 from backend.notification import user_repository as M_Telegram
+from backend.trade import signal_logic as S_Strategy
+from backend.trade.signal_queue import Signal_Que as S_Signal_Que
 
 # ----- VARIABLE --------------------------------------------------
 
-_scanner_thread = None
-_scanner_stop_event = None
-_scanner_status = "stopped" # possible states: stopped, running, waiting, starting, stopping
+_stats_lock = L_Thread.RLock()
+_scanner_thread: Optional[L_Thread.Thread] = None
+_scanner_stop_event: Optional[L_Thread.Event] = None
+_scanner_status: str = "stopped"
 
-# Scanner status information
-_scanner_stats = {
-    'total_symbols': 0,
-    'scanned_symbols': 0,
-    'current_symbol': '-',
-    'current_period': '-',
-    'found_signals': 0,
-    'last_signal_time': None,
-    'current_price': '-',
-    'last_zigzag_level': '-',
-    'last_fibo_level': '-'
+# Scanner status information (guarded by _stats_lock)
+_scanner_stats: Dict[str, Any] = {
+    "total_symbols": 0,
+    "scanned_symbols": 0,
+    "current_symbol": "-",
+    "current_period": "-",
+    "found_signals": 0,
+    "last_signal_time": None,
+    "current_price": "-",
+    "last_zigzag_level": "-",
+    "last_fibo_level": "-",
 }
 
+# Deduplication cooldown tracking: (symbol, period, direction) -> monotonic timestamp
+_signal_cooldowns: Dict[Tuple[str, str, str], float] = {}
+
 # Callback to clear the Recent Activities table
-_activity_table_clear_callback = None
-def set_activity_table_clear_callback(cb):
+_activity_table_clear_callback: Optional[Callable[[], None]] = None
+
+
+def set_activity_table_clear_callback(cb: Optional[Callable[[], None]]) -> None:
     global _activity_table_clear_callback
     _activity_table_clear_callback = cb
 
-# ----- FUCNTION --------------------------------------------------
 
-def F_Get_Price(symbol):
-    # DESC: Gets the current price of the symbol
+def clear_signal_cooldowns() -> None:
+    """Clear active signal deduplication cooldown entries."""
+    with _stats_lock:
+        _signal_cooldowns.clear()
+
+
+# ----- FUNCTION --------------------------------------------------
+
+
+def F_Get_Price(symbol: str) -> str:
+    """Return the latest 1m close price formatted to 8 decimals."""
     try:
         closes = S_Bybit.F_Get_Close(symbol, "1")
-        if closes and len(closes) > 0: return f"{closes[-1]:.8f}"
+        if closes:
+            return f"{closes[-1]:.8f}"
         return "-"
-    except: return "-"
+    except Exception:
+        return "-"
 
-def F_Get_Zigzag(closes, highs, lows, zigzag_period):
-    # DESC: Calculates the last ZigZag level
+
+def F_Get_Zigzag(closes: List[float], highs: List[float], lows: List[float], zigzag_period: int) -> str:
+    """Calculate the most recent ZigZag pivot price formatted to 8 decimals."""
     try:
         zigzag = S_Strategy.F_Get_ZigZag_Periodic(closes, zigzag_period)
-        if zigzag and len(zigzag) > 0: return f"{zigzag[-1]:.8f}"
+        if zigzag:
+            return f"{zigzag[-1]:.8f}"
         return "-"
-    except: return "-"
+    except Exception:
+        return "-"
 
-def F_Scan(symbol_data, periods_to_scan, zigzag_period):
-    symbol = symbol_data['symbol']
-    global _scanner_stats
-    
-    # NOTE: Incrementing shared counter is not thread-safe without lock, but strict accuracy isn't critical here.
-    # For better thread safety, we should use a lock, but keeping it simple for now to match performance requirements.
-    _scanner_stats['scanned_symbols'] += 1
-    
+
+def _is_on_cooldown(symbol: str, period: str, direction: str, cooldown_seconds: float) -> bool:
+    if cooldown_seconds <= 0:
+        return False
+    key = (symbol.upper(), str(period), direction.upper())
+    now = L_Time.monotonic()
+    with _stats_lock:
+        last_sent = _signal_cooldowns.get(key)
+        if last_sent is not None and (now - last_sent) < cooldown_seconds:
+            return True
+        _signal_cooldowns[key] = now
+        return False
+
+
+def _emit_signal(
+    symbol: str,
+    period: str,
+    direction: str,
+    signal_result: Dict[str, Any],
+    current_price_str: str,
+    volume: float,
+    notify: bool,
+    save_to_db: bool,
+    cooldown_seconds: float,
+) -> Optional[Dict[str, Any]]:
+    fibo_levels = signal_result.get("fib_levels") or {}
+    stop_loss = float(signal_result.get("stop_loss") or fibo_levels.get("1.272") or 0.0)
+    take_profit = float(signal_result.get("take_profit") or fibo_levels.get("0.0") or 0.0)
+    if stop_loss <= 0 or take_profit <= 0:
+        return None
+
+    if _is_on_cooldown(symbol, period, direction, cooldown_seconds):
+        return None
+
+    now_hms = L_Time.strftime("%H:%M:%S")
+    with _stats_lock:
+        _scanner_stats["found_signals"] += 1
+        _scanner_stats["last_signal_time"] = now_hms
+
+    risk_reward = signal_result.get("risk_reward", 0.0)
+    pattern = signal_result.get("pattern", "HH-LH-HH" if direction == "LONG" else "LL-LH-LL")
+    reason = signal_result.get("reason", "")
+
+    log_title = "LongSignal" if direction == "LONG" else "ShortSignal"
+    log_message = (
+        f"{direction} SIGNAL | Symbol: {symbol} | Period: {period} | "
+        f"Price: {current_price_str} | Stop Loss: {stop_loss:.8f} | "
+        f"Take Profit: {take_profit:.8f} | R:R: {risk_reward}"
+    )
+    M_Log.F_Add_Log("transaction", log_title, log_message)
+
+    if save_to_db:
+        DB.save_signal(
+            symbol=symbol,
+            period=str(period),
+            direction=direction,
+            price=current_price_str,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            volume=volume,
+            pattern=pattern,
+            fib_levels=fibo_levels,
+            reason=reason,
+            risk_reward=risk_reward,
+        )
+
+    if notify:
+        icon = "🟢" if direction == "LONG" else "🔴"
+        telegram_message = (
+            f"{icon} {direction} SIGNAL\n\n"
+            f"Symbol: {symbol}\n"
+            f"Period: {period}\n"
+            f"Price: {current_price_str}\n"
+            f"SL: {stop_loss:.6f} | TP: {take_profit:.6f}"
+        )
+        users = M_Telegram.F_Get_All_Users()
+        for user_id, user_data in users.items():
+            if user_data.get("user_active", False):
+                S_Telegram.F_Send_Message(user_id, telegram_message, parse_mode="HTML")
+
+    signal_data = {
+        "time": now_hms,
+        "symbol": symbol,
+        "period": str(period),
+        "direction": direction,
+        "price": current_price_str,
+        "volume": volume,
+        "stop_loss": stop_loss,
+        "take_profit": take_profit,
+        "risk_reward": risk_reward,
+        "fibo3": fibo_levels.get("0.382", "-"),
+        "fibo4": fibo_levels.get("0.5", "-"),
+        "fibo5": fibo_levels.get("0.618", "-"),
+        "pattern": pattern,
+        "reason": reason,
+        "fib_0_0": fibo_levels.get("0.0", "-"),
+        "fib_0_01": fibo_levels.get("0.01", "-"),
+        "fib_0_236": fibo_levels.get("0.236", "-"),
+        "fib_0_382": fibo_levels.get("0.382", "-"),
+        "fib_1_0": fibo_levels.get("1.0", "-"),
+    }
+    S_Signal_Que.put(signal_data)
+    return signal_data
+
+
+def scan_single_symbol(
+    symbol: str,
+    period: str,
+    zigzag_period: int = 10,
+    volume: Optional[float] = None,
+    notify: bool = True,
+    save_to_db: bool = True,
+    cooldown_seconds: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch klines in one HTTP call and evaluate long/short ZigZag-Fibonacci signals."""
+    with _stats_lock:
+        _scanner_stats["current_symbol"] = symbol
+        _scanner_stats["current_period"] = str(period)
+
+    klines = S_Bybit.F_Get_Klines(symbol, str(period), limit=300)
+    if not klines:
+        return []
+
+    closes = klines.get("closes", [])
+    highs = klines.get("highs", [])
+    lows = klines.get("lows", [])
+    if not closes or not highs or not lows:
+        return []
+
+    current_price_str = f"{closes[-1]:.8f}"
+    last_zigzag = F_Get_Zigzag(closes, highs, lows, zigzag_period)
+    last_fibo = S_Strategy.F_Get_Fibonacci(closes, highs, lows, zigzag_period)
+
+    with _stats_lock:
+        _scanner_stats["current_price"] = current_price_str
+        _scanner_stats["last_zigzag_level"] = last_zigzag
+        _scanner_stats["last_fibo_level"] = last_fibo
+
+    effective_cooldown = (
+        float(cooldown_seconds)
+        if cooldown_seconds is not None
+        else float(M_Bybit.get_settings().signal_cooldown_seconds)
+    )
+
+    long_signal = S_Strategy.F_Get_Long_Signal(closes, highs, lows, zigzag_period)
+    short_signal = S_Strategy.F_Get_Short_Signal(closes, highs, lows, zigzag_period)
+
+    emitted: List[Dict[str, Any]] = []
+    resolved_volume: Optional[float] = volume
+
+    for direction, sig_res in (("LONG", long_signal), ("SHORT", short_signal)):
+        if sig_res.get("signal") == direction.lower():
+            if resolved_volume is None:
+                resolved_volume = S_Bybit.F_Get_Volume(symbol)
+            item = _emit_signal(
+                symbol=symbol,
+                period=str(period),
+                direction=direction,
+                signal_result=sig_res,
+                current_price_str=current_price_str,
+                volume=float(resolved_volume or 0.0),
+                notify=notify,
+                save_to_db=save_to_db,
+                cooldown_seconds=effective_cooldown,
+            )
+            if item is not None:
+                emitted.append(item)
+
+    return emitted
+
+
+def F_Scan(symbol_data: Dict[str, Any], periods_to_scan: List[str], zigzag_period: int) -> None:
+    """Scan a single symbol across all configured periods."""
+    symbol = symbol_data["symbol"]
+    volume = symbol_data.get("volume")
+
+    with _stats_lock:
+        _scanner_stats["scanned_symbols"] += 1
+
     for period in periods_to_scan:
-        if _scanner_stop_event.is_set(): break
-        _scanner_stats['current_symbol'] = symbol
-        _scanner_stats['current_period'] = period
-        
-        # Optimize: Fetch data for all periods in parallel or batch if possible in future
-        closes = S_Bybit.F_Get_Close(symbol, period)
-        highs = S_Bybit.F_Get_High(symbol, period)
-        lows = S_Bybit.F_Get_Low(symbol, period)
-        
-        if closes is None or highs is None or lows is None or not (closes and highs and lows):
-            signal_data = {
-                "symbol": symbol,
-                "volume": '-',
-                "period": period,
-                "price": '-',
-                "pattern": 'no data',
-                "fib_0_0": '-',
-                "fib_0_01": '-',
-                "fib_0_236": '-',
-                "fib_0_382": '-',
-                "fib_1_0": '-'
-            }
-            # Only put empty signals if needed for debugging, excessive queue usage can clog UI
-            # S_Signal_Que.put(signal_data) 
-            continue
-
-        _scanner_stats['current_price'] = F_Get_Price(symbol)
-        _scanner_stats['last_zigzag_level'] = F_Get_Zigzag(closes, highs, lows, zigzag_period)
-        _scanner_stats['last_fibo_level'] = S_Strategy.F_Get_Fibonacci(closes, highs, lows)
-        
-        long_signal = S_Strategy.F_Get_Long_Signal(closes, highs, lows, zigzag_period)
-        short_signal = S_Strategy.F_Get_Short_Signal(closes, highs, lows, zigzag_period)
-        
-        # --- LONG SIGNAL ---
-        if long_signal.get("signal") == "long":
-            fibo_levels = S_Strategy.F_Get_Fibonacci(closes, highs, lows)
-            stop_loss = fibo_levels.get('1.272', 0) if fibo_levels else 0
-            take_profit = fibo_levels.get('1.0', 0) if fibo_levels else 0
-            fibo3 = fibo_levels.get('0.382', '-') if fibo_levels else '-'
-            fibo4 = fibo_levels.get('0.5', '-') if fibo_levels else '-'
-            fibo5 = fibo_levels.get('0.618', '-') if fibo_levels else '-'
-            volume = S_Bybit.F_Get_Volume(symbol)
-            
-            if stop_loss == 0 or take_profit == 0: continue
-            
-            _scanner_stats['found_signals'] += 1
-            _scanner_stats['last_signal_time'] = L_Time.strftime("%H:%M:%S")
-            log_message = (f"LONG SIGNAL | Symbol: {symbol} | Period: {period} | "
-                         f"Price: {_scanner_stats['current_price']} | Stop Loss: {stop_loss:.8f} | "
-                         f"Take Profit: {take_profit:.8f}")
-
-            M_Log.F_Add_Log('transaction', 'LongSignal', log_message)
-            telegram_message = f"🟢 LONG SIGNAL\n\n" \
-                f"Symbol: {symbol}\n" \
-                f"Period: {period}\n" \
-                f"Price: {_scanner_stats['current_price']}"
-
-            users = M_Telegram.F_Get_All_Users()
-            for user_id, user_data in users.items():
-                if user_data.get('user_active', False): S_Telegram.F_Send_Message(user_id, telegram_message, parse_mode='HTML')
-
-            # --- Add signal to GUI queue ---
-            signal_data = {
-                "time": L_Time.strftime("%H:%M:%S"),
-                "symbol": symbol,
-                "period": period,
-                "direction": "LONG",
-                "price": _scanner_stats['current_price'],
-                "volume": volume,
-                "stop_loss": stop_loss,
-                "take_profit": take_profit,
-                "fibo3": fibo3,
-                "fibo4": fibo4,
-                "fibo5": fibo5,
-                "pattern": "HH-LH-HH",
-                "fib_0_0": fibo_levels.get('0.0', '-'),
-                "fib_0_01": fibo_levels.get('0.01', '-'),
-                "fib_0_236": fibo_levels.get('0.236', '-'),
-                "fib_0_382": fibo_levels.get('0.382', '-'),
-                "fib_1_0": fibo_levels.get('1.0', '-')
-            }
-
-            S_Signal_Que.put(signal_data)
+        if _scanner_stop_event is not None and _scanner_stop_event.is_set():
+            break
+        scan_single_symbol(
+            symbol=symbol,
+            period=str(period),
+            zigzag_period=int(zigzag_period),
+            volume=volume,
+        )
 
 
-        # --- SHORT SIGNAL ---
-        if short_signal.get("signal") == "short":
-            fibo_levels = S_Strategy.F_Get_Fibonacci(closes, highs, lows)
-            stop_loss = fibo_levels.get('1.272', 0) if fibo_levels else 0
-            take_profit = fibo_levels.get('1.0', 0) if fibo_levels else 0
-            fibo3 = fibo_levels.get('0.382', '-') if fibo_levels else '-'
-            fibo4 = fibo_levels.get('0.5', '-') if fibo_levels else '-'
-            fibo5 = fibo_levels.get('0.618', '-') if fibo_levels else '-'
-            volume = S_Bybit.F_Get_Volume(symbol)
-            
-            if stop_loss == 0 or take_profit == 0: continue
-            
-            _scanner_stats['found_signals'] += 1
-            _scanner_stats['last_signal_time'] = L_Time.strftime("%H:%M:%S")
-            log_message = (f"SHORT SIGNAL | Symbol: {symbol} | Period: {period} | "
-                         f"Price: {_scanner_stats['current_price']} | Stop Loss: {stop_loss:.8f} | "
-                         f"Take Profit: {take_profit:.8f}")
+def F_Scanner() -> None:
+    """Main scanner loop executed in a background thread."""
+    global _scanner_status
 
-            M_Log.F_Add_Log('transaction', 'ShortSignal', log_message)
-            telegram_message = f"🔴 SHORT SIGNAL\n\n" \
-                f"Symbol: {symbol}\n" \
-                f"Period: {period}\n" \
-                f"Price: {_scanner_stats['current_price']}"
+    max_workers = max(1, int(M_Bybit.get_settings().scanner_max_workers))
+    stop_event = _scanner_stop_event
+    if stop_event is None:
+        return
 
-            users = M_Telegram.F_Get_All_Users()
-            for user_id, user_data in users.items():
-                if user_data.get('user_active', False): S_Telegram.F_Send_Message(user_id, telegram_message, parse_mode='HTML')
-
-            signal_data = {
-                "time": L_Time.strftime("%H:%M:%S"),
-                "symbol": symbol,
-                "period": period,
-                "direction": "SHORT",
-                "price": _scanner_stats['current_price'],
-                "volume": volume,
-                "stop_loss": stop_loss,
-                "take_profit": take_profit,
-                "fibo3": fibo3,
-                "fibo4": fibo4,
-                "fibo5": fibo5,
-                "pattern": "LL-LH-LL",
-                "fib_0_0": fibo_levels.get('0.0', '-'),
-                "fib_0_01": fibo_levels.get('0.01', '-'),
-                "fib_0_236": fibo_levels.get('0.236', '-'),
-                "fib_0_382": fibo_levels.get('0.382', '-'),
-                "fib_1_0": fibo_levels.get('1.0', '-')
-            }
-
-            S_Signal_Que.put(signal_data)
-
-def F_Scanner():
-    # DESC: Main loop of the scanner. This function runs in a thread.
-    global _scanner_status, _scanner_stats
-    
-    # Initialize ThreadPoolExecutor with a reasonable number of workers
-    # Adjust max_workers based on system capabilities and API rate limits
-    MAX_WORKERS = 5 
-    
-    while not _scanner_stop_event.is_set():
+    while not stop_event.is_set():
         try:
-            _scanner_status = "running"
-            settings = M_Bybit.F_Get_Settings()
-            zigzag_period = settings.get('zigzag_period')
-            period_str_1 = settings.get('period_1')
-            period_str_2 = settings.get('period_2')
-            wait_time = settings.get('wait_time', 60)
-            
-            if not all([zigzag_period, period_str_1, period_str_2]):
-                M_Log.F_Add_Log('error', 'ScannerLoop',
-                               'Settings (zigzag_period, period_1, period_2) could not be loaded completely.')
+            with _stats_lock:
+                _scanner_status = "running"
 
-                _scanner_stop_event.wait(60)
+            settings = M_Bybit.F_Get_Settings()
+            zigzag_period = int(settings.get("zigzag_period") or 10)
+            period_str_1 = settings.get("period_1")
+            period_str_2 = settings.get("period_2")
+            wait_time = int(settings.get("wait_time") or 60)
+
+            if not all([zigzag_period, period_str_1, period_str_2]):
+                M_Log.F_Add_Log(
+                    "error",
+                    "ScannerLoop",
+                    "Settings (zigzag_period, period_1, period_2) could not be loaded completely.",
+                )
+                stop_event.wait(60)
                 continue
 
-            def map_period_to_api(period_str):
-                period_map = M_Bybit.F_Get_Period()
-                return period_map.get(period_str, period_str)
-
-            periods_to_scan = [map_period_to_api(period_str_1), map_period_to_api(period_str_2)]
+            period_map = M_Bybit.F_Get_Period()
+            periods_to_scan = [
+                period_map.get(str(period_str_1), str(period_str_1)),
+                period_map.get(str(period_str_2), str(period_str_2)),
+            ]
             symbols_to_scan = S_Bybit.F_Get_Symbol()
-            
+
             if symbols_to_scan is None:
-                M_Log.F_Add_Log('alert', 'ScannerLoop', 'Could not retrieve symbol list due to network error. Will retry in 30 seconds.')
-                _scanner_status = "waiting" # Set status to waiting
-                _scanner_stats['current_symbol'] = "Waiting for connection..."
-                _scanner_stop_event.wait(30)
-                continue # Return to the start of the loop
+                M_Log.F_Add_Log(
+                    "alert",
+                    "ScannerLoop",
+                    "Could not retrieve symbol list due to network error. Will retry in 30 seconds.",
+                )
+                with _stats_lock:
+                    _scanner_status = "waiting"
+                    _scanner_stats["current_symbol"] = "Waiting for connection..."
+                stop_event.wait(30)
+                continue
 
-            _scanner_stats['total_symbols'] = len(symbols_to_scan)
-            _scanner_stats['scanned_symbols'] = 0
-            _scanner_stats['found_signals'] = 0
-            
-            # Using ThreadPoolExecutor safely manages thread lifecycle
-            with L_Futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                futures = []
-                for symbol_data in symbols_to_scan:
-                    if _scanner_stop_event.is_set(): 
-                        executor.shutdown(wait=False, cancel_futures=True)
+            with _stats_lock:
+                _scanner_stats["total_symbols"] = len(symbols_to_scan)
+                _scanner_stats["scanned_symbols"] = 0
+
+            with L_Futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(F_Scan, symbol_data, periods_to_scan, zigzag_period)
+                    for symbol_data in symbols_to_scan
+                    if not stop_event.is_set()
+                ]
+                for future in L_Futures.as_completed(futures):
+                    if stop_event.is_set():
                         break
-                    
-                    future = executor.submit(F_Scan, symbol_data, periods_to_scan, zigzag_period)
-                    futures.append(future)
-                
-                # Wait for all submitted tasks to complete
-                # We do this in a way that respects the stop event if possible, 
-                # but map/submit blocks until completion or exception.
-                # L_Futures.wait(futures) is blocking.
-                
-                # Monitor for stop event while waiting
-                done, not_done = L_Futures.wait(futures, return_when=L_Futures.FIRST_EXCEPTION)
-                # If we broke out due to exception, we just continue loop and re-enter or catch error
-            
-            if _scanner_stop_event.is_set(): break
+                    try:
+                        future.result()
+                    except Exception as e:
+                        M_Log.F_Add_Log("error", "ScannerWorkerError", str(e))
 
-            _scanner_status = "waiting"
-            _scanner_stats['current_symbol'] = "In waiting mode..."
-            _scanner_stats['current_period'] = f"{wait_time}s"
-            _scanner_stats['current_price'] = "-"
-            _scanner_stats['last_zigzag_level'] = "-"
-            _scanner_stats['last_fibo_level'] = "-"
-            
-            # Smart wait that can be interrupted
-            _scanner_stop_event.wait(wait_time)
-            
+            if stop_event.is_set():
+                break
+
+            with _stats_lock:
+                _scanner_status = "waiting"
+                _scanner_stats["current_symbol"] = "In waiting mode..."
+                _scanner_stats["current_period"] = f"{wait_time}s"
+                _scanner_stats["current_price"] = "-"
+                _scanner_stats["last_zigzag_level"] = "-"
+                _scanner_stats["last_fibo_level"] = "-"
+
+            stop_event.wait(wait_time)
         except Exception as e:
-            M_Log.F_Add_Log('error', 'ScannerLoopError', str(e))
-            _scanner_status = "waiting"
-            _scanner_stop_event.wait(60)
-            
-    _scanner_status = "stopped"
-    
-def F_Start_Scanner():
-    # DESC: Starts the scanner as a thread
-    global _scanner_thread, _scanner_stop_event, _scanner_status, _scanner_stats
-    if _scanner_status == "running": return {"status": "error", "message": "Scanner is already running."}
-    if _activity_table_clear_callback: _activity_table_clear_callback()
-    _scanner_stats.update({
-        'total_symbols': 0,
-        'scanned_symbols': 0,
-        'current_symbol': '-',
-        'current_period': '-',
-        'found_signals': 0,
-        'last_signal_time': None,
-        'current_price': '-',
-        'last_zigzag_level': '-',
-        'last_fibo_level': '-'
-    })
+            M_Log.F_Add_Log("error", "ScannerLoopError", str(e))
+            with _stats_lock:
+                _scanner_status = "waiting"
+            stop_event.wait(60)
 
-    _scanner_stop_event = L_Thread.Event()
-    _scanner_thread = L_Thread.Thread(target=F_Scanner, daemon=True)
+    with _stats_lock:
+        _scanner_status = "stopped"
+
+
+def F_Start_Scanner() -> Dict[str, str]:
+    """Start the scanner background thread."""
+    global _scanner_thread, _scanner_stop_event, _scanner_status
+
+    with _stats_lock:
+        if _scanner_status == "running":
+            return {"status": "error", "message": "Scanner is already running."}
+        _scanner_stats.update(
+            {
+                "total_symbols": 0,
+                "scanned_symbols": 0,
+                "current_symbol": "-",
+                "current_period": "-",
+                "found_signals": 0,
+                "last_signal_time": None,
+                "current_price": "-",
+                "last_zigzag_level": "-",
+                "last_fibo_level": "-",
+            }
+        )
+        _scanner_stop_event = L_Thread.Event()
+        _scanner_status = "running"
+
+    if _activity_table_clear_callback:
+        _activity_table_clear_callback()
+
+    _scanner_thread = L_Thread.Thread(target=F_Scanner, name="ScannerEngine", daemon=True)
     _scanner_thread.start()
-    _scanner_status = "running"
     return {"status": "success", "message": "Scanner started."}
 
-def F_Stop_Scanner():
-    # DESC: Stops the running scanner thread
-    global _scanner_thread, _scanner_stop_event, _scanner_status
-    if _scanner_status not in ["running", "waiting"]: return {"status": "error", "message": "Scanner is not running."}
-    _scanner_status = "stopping"
-    _scanner_stop_event.set()
-    # Wait for thread to finish with a timeout
-    if _scanner_thread: _scanner_thread.join(timeout=10)
-    _scanner_thread = None
-    _scanner_status = "stopped"
+
+def F_Stop_Scanner() -> Dict[str, str]:
+    """Stop the running scanner thread."""
+    global _scanner_thread, _scanner_status
+
+    with _stats_lock:
+        if _scanner_status not in ("running", "waiting"):
+            return {"status": "error", "message": "Scanner is not running."}
+        _scanner_status = "stopping"
+        stop_event = _scanner_stop_event
+        thread = _scanner_thread
+
+    if stop_event is not None:
+        stop_event.set()
+    if thread is not None:
+        thread.join(timeout=10)
+
+    with _stats_lock:
+        _scanner_thread = None
+        _scanner_status = "stopped"
     return {"status": "success", "message": "Scanner stopped."}
 
-def F_Get_Status_Scanner():
-    # DESC: Returns the current status and detailed information of the scanner
-    global _scanner_stats
-    status_info = {
-        "status": _scanner_status,
-        "total_symbols": _scanner_stats['total_symbols'],
-        "scanned_symbols": _scanner_stats['scanned_symbols'],
-        "current_symbol": _scanner_stats['current_symbol'],
-        "current_period": _scanner_stats['current_period'],
-        "found_signals": _scanner_stats['found_signals'],
-        "last_signal_time": _scanner_stats['last_signal_time'],
-        "current_price": _scanner_stats['current_price'],
-        "last_zigzag_level": _scanner_stats['last_zigzag_level'],
-        "last_fibo_level": _scanner_stats['last_fibo_level']
-    }
-    return status_info
+
+def F_Get_Status_Scanner() -> Dict[str, Any]:
+    """Return a thread-safe snapshot of scanner status and metrics."""
+    with _stats_lock:
+        return {
+            "status": _scanner_status,
+            "total_symbols": _scanner_stats["total_symbols"],
+            "scanned_symbols": _scanner_stats["scanned_symbols"],
+            "current_symbol": _scanner_stats["current_symbol"],
+            "current_period": _scanner_stats["current_period"],
+            "found_signals": _scanner_stats["found_signals"],
+            "last_signal_time": _scanner_stats["last_signal_time"],
+            "current_price": _scanner_stats["current_price"],
+            "last_zigzag_level": _scanner_stats["last_zigzag_level"],
+            "last_fibo_level": _scanner_stats["last_fibo_level"],
+        }

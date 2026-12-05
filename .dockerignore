@@ -1,0 +1,33 @@
+# Version control & CI
+.git/
+.github/
+.gitignore
+.dockerignore
+
+# Python virtualenvs & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local secrets & runtime artifacts
+.env
+.env.*
+!.env.example
+data/*.db*
+e_database/*.json
+*.log
+
+# Frontend web app, docs, tests, showcase & helper scripts
+web/
+docs/
+tests/
+assets/
+scripts/

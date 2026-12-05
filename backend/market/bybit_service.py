@@ -1,12 +1,13 @@
 # ----- HEADER --------------------------------------------------
-
 # File: bybit_service.py
-# Description: Auto-generated header for structural compliance.
+# Description: Keyless-capable Bybit V5 REST client with bounded retries and single-call klines.
 
 # ----- LIBRARY --------------------------------------------------
 
+import threading as L_Threading
 import time as L_Time
-from typing import Dict, List, Optional, Any, Union
+from typing import Any, Callable, Dict, List, Optional, Union
+
 from pybit.unified_trading import HTTP as L_Bybit_HTTP
 
 from backend.core import config as M_Bybit
@@ -14,199 +15,212 @@ from backend.logger import log_service as M_Log
 
 # ----- VARIABLE --------------------------------------------------
 
+_session_lock = L_Threading.Lock()
 _session: Optional[L_Bybit_HTTP] = None
+_PLACEHOLDER_VALUES = frozenset({"", "YOUR_API_KEY_HERE", "YOUR_SECRET_KEY_HERE"})
 
 # ----- FUNCTION --------------------------------------------------
 
-def _get_session() -> L_Bybit_HTTP:
-    """
-    Internal helper to get or create the Bybit HTTP session.
-    """
-    global _session
-    if _session is None:
-        keys = M_Bybit.F_Get_Bot_Keys()
-        api_key = keys.get("main_api_key")
-        secret_key = keys.get("main_secret_key")
-        
-        # Initialize HTTP session
-        # Note: We are using MAINNET (testnet=False). 
-        # By default pybit uses requests.
-        try:
-            _session = L_Bybit_HTTP(
-                testnet=False,
-                api_key=api_key,
-                api_secret=secret_key
-            )
-        except Exception as e:
-            M_Log.F_Add_Log('error', 'BybitSessionInit', f"Failed to initialize Bybit session: {e}")
-            raise e
-            
-    return _session
 
-def _handle_api_call(p_func, *args, **kwargs):
-    """
-    Generic wrapper to handle Bybit API calls with rate limiting (429) backoff.
-    """
-    max_retries = 3
-    retry_delay = 5
-    
+def _is_valid_credential(value: Optional[str]) -> bool:
+    return bool(value and value.strip() and value.strip() not in _PLACEHOLDER_VALUES)
+
+
+def reset_session() -> None:
+    """Reset cached Bybit HTTP session (useful after settings or credential changes)."""
+    global _session
+    with _session_lock:
+        _session = None
+
+
+def _get_session() -> L_Bybit_HTTP:
+    """Return or lazily create the Bybit HTTP session (supports keyless public access)."""
+    global _session
+    with _session_lock:
+        if _session is None:
+            keys = M_Bybit.F_Get_Bot_Keys()
+            api_key = keys.get("main_api_key")
+            secret_key = keys.get("main_secret_key")
+            testnet = bool(M_Bybit.get_settings().bybit_testnet)
+
+            try:
+                if _is_valid_credential(api_key) and _is_valid_credential(secret_key):
+                    _session = L_Bybit_HTTP(
+                        testnet=testnet,
+                        api_key=api_key,
+                        api_secret=secret_key,
+                    )
+                else:
+                    _session = L_Bybit_HTTP(testnet=testnet)
+            except Exception as e:
+                M_Log.F_Add_Log("error", "BybitSessionInit", f"Failed to initialize Bybit session: {e}")
+                raise
+        return _session
+
+
+def _handle_api_call(
+    p_func: Callable[..., Any],
+    *args: Any,
+    max_retries: int = 3,
+    base_delay: float = 1.0,
+    **kwargs: Any,
+) -> Any:
+    """Execute a Bybit API call with bounded exponential-backoff retries."""
+    last_error: Optional[Exception] = None
     for attempt in range(max_retries):
         try:
-            # Set a standard timeout for all pybit internal requests if possible, 
-            # though pybit handles its own requests session.
             return p_func(*args, **kwargs)
         except Exception as e:
+            last_error = e
             error_msg = str(e)
-            if "429" in error_msg or "Too Many Requests" in error_msg:
-                M_Log.F_Add_Log('alert', 'RateLimit', f"Rate limit hit. Retrying in {retry_delay}s... (Attempt {attempt+1}/{max_retries})")
-                L_Time.sleep(retry_delay)
-                retry_delay *= 2 # Exponential backoff
-            elif "timeout" in error_msg.lower():
-                M_Log.F_Add_Log('error', 'NetworkTimeout', f"Request timed out: {p_func.__name__}")
-                if attempt == max_retries - 1: raise e
-                L_Time.sleep(2)
-            else:
-                raise e
+            is_rate_limit = "429" in error_msg or "Too Many Requests" in error_msg
+            is_transient = is_rate_limit or "timeout" in error_msg.lower() or "connection" in error_msg.lower()
+            if is_transient and attempt < max_retries - 1:
+                delay = base_delay * (2**attempt)
+                tag = "RateLimit" if is_rate_limit else "NetworkTransient"
+                M_Log.F_Add_Log(
+                    "alert",
+                    tag,
+                    f"{getattr(p_func, '__name__', 'api_call')} retrying in {delay:.1f}s "
+                    f"(attempt {attempt + 1}/{max_retries}): {e}",
+                )
+                L_Time.sleep(delay)
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
     return None
 
+
 def F_Get_Bybit_Symbol_Info() -> List[Dict[str, Any]]:
-    # DESC: Fetches symbol information from Bybit's public API. 
-    while True:
-        try:
-            session = _get_session()
-            response = _handle_api_call(session.get_instruments_info, category="linear")
-            return response.get('result', {}).get('list', [])
-        except Exception as e:
-            M_Log.F_Add_Log('alert', 'F_Get_Bybit_Symbol_Info', f"API error: {e}")
-            L_Time.sleep(30)
-            continue
-
-def F_Get_Bybit_Ticker_Info() -> List[Dict[str, Any]]:
-    # DESC: Fetches ticker information from Bybit's public API. 
-    while True:
-        try:
-            session = _get_session()
-            response = _handle_api_call(session.get_tickers, category="linear")
-            return response.get('result', {}).get('list', [])
-        except Exception as e:
-            M_Log.F_Add_Log('alert', 'F_Get_Bybit_Ticker_Info', f"API error: {e}")
-            L_Time.sleep(30)
-            continue
-
-def F_Get_Symbol() -> Optional[List[Dict[str, Union[str, float]]]]:
-    # DESC: Returns a list of symbols filtered by volume from Bybit. 
-    settings = M_Bybit.F_Get_Settings()
-    parity = settings.get('parity', '').upper()
-    min_volume = int(settings.get('min_volume', 0))
-    try:
-        symbols_info = F_Get_Bybit_Symbol_Info()
-        if not symbols_info: return None
-        tickers = F_Get_Bybit_Ticker_Info()
-        if not tickers: return None
-        ticker_dict = {t['symbol']: t for t in tickers}
-        filtered = []
-        for s in symbols_info:
-            symbol = s['symbol']
-            if not symbol.endswith(parity): continue
-            ticker = ticker_dict.get(symbol)
-            if not ticker: continue
-            volume = float(ticker.get('turnover24h', 0))
-            if volume >= min_volume: filtered.append({'symbol': symbol, 'volume': volume})
-        return filtered
-    except Exception as e:
-        M_Log.F_Add_Log('error', 'F_Get_Symbol', str(e))
-        return []
-
-def F_Get_Close(p_symbol: str, p_period: str) -> List[float]:
-    # DESC: Returns closing prices for a symbol/period from Bybit.
-    return _fetch_kline_data(p_symbol, p_period, index=4)
-
-def F_Get_High(p_symbol: str, p_period: str) -> List[float]:
-    # DESC: Returns high prices for a symbol/period from Bybit.
-    return _fetch_kline_data(p_symbol, p_period, index=2)
-
-def F_Get_Low(p_symbol: str, p_period: str) -> List[float]:
-    # DESC: Returns low prices for a symbol/period from Bybit. 
-    return _fetch_kline_data(p_symbol, p_period, index=3)
-
-def _fetch_kline_data(symbol: str, period: str, index: int) -> List[float]:
-    """
-    Helper function to fetch kline data and extract specific index.
-    index 4 = close, index 2 = high, index 3 = low
-    """
-    while True:
-        try:
-            session = _get_session()
-            response = _handle_api_call(
-                session.get_kline,
-                category="linear",
-                symbol=symbol,
-                interval=period,
-                limit=500
-            )
-            kline_list = response.get('result', {}).get('list', [])
-            # Bybit V5 returns klines in reverse order (newest first), 
-            # but usually strategies expect oldest first or consistent order.
-            # The original code acted on index 4.
-            # Pybit V5 kline: [startTime, open, high, low, close, volume, turnover]
-            
-            # Note: Verify if the original code expected reverse order or not.
-            # Original code: `closes = [float(item[4]) for item in kline_list]`
-            # Calls are usually `closes[-1]` which implies the list was appended to?
-            # API returns Newest -> Oldest. 
-            # If we want time series, we usually want Oldest -> Newest.
-            # However, I will keep the raw list order to minimize logic change risk, 
-            # BUT usually standard TA libs expect Oldest->Newest.
-            # Let's check `requests` logic. standard API responses are Newest First.
-            # If original code did `closes[-1]`, that would be the OLDEST candle if raw list.
-            # IF original code worked, `closes[-1]` was the one it checked?
-            # Wait, `c_scanner.py` acts on `closes[-1]`. 
-            # If API returns [Newest, ..., Oldest], then [-1] is Oldest.
-            # This seems wrong for "Current Price". 
-            # Usually `closes[0]` is current if Newest First.
-            # OR the original `requests` code received Oldest First?
-            # Bybit V5 documentation says: "Sort in reverse chronological order".
-            
-            # Let's look at `c_scanner.py`: `closes[-1]` is used as current price.
-            # If `kline_list` from API (Newest First) was used directly:
-            # item[0] = Newest. item[-1] = Oldest.
-            # That implies the bot was looking at 500 candles ago? 
-            # THAT WOULD BE A MAJOR BUG IN THE ORIGINAL CODE if V5 was used.
-            # Original code used: `https://api.bybit.com/v5/market/kline`
-            # Answer: Yes, V5 returns reverse chronological.
-            # So `list[0]` is the current candle.
-            # BUT the original code did `closes[-1]`. 
-            # This implies the user might have had a buggy bot or I am misinterpreting.
-            # HOWEVER, `F_Get_Price` grabs `F_Get_Close(..., "1")` and takes `closes[-1]`.
-            # If that is Oldest, it is VERY wrong.
-            
-            # CORRECTION: Many libraries REVERSE the list to be Oldest -> Newest.
-            # But the original code `a_bybit.py` did NOT reverse it.
-            # `closes = [float(item[4]) for item in kline_list]`
-            # It just mapped it.
-            
-            # Let's assume the user wants the standard time series (Oldest -> Newest).
-            # I will reverse the list here to make it "Correct" for standard usage (closes[-1] = Newest).
-            # This fixes the potential bug in the original code seamlessly.
-            
-            values = [float(item[index]) for item in kline_list]
-            values.reverse() # Now it is Oldest -> Newest. closes[-1] is CURRENT.
-            
-            return values
-        except Exception as e:
-            M_Log.F_Add_Log('alert', f'F_Get_Kline_{index}', f"Network error ({symbol}): {e}")
-            L_Time.sleep(30)
-            continue
-
-def F_Get_Volume(p_symbol: str) -> float:
-    # DESC: Returns 24h trading volume for a symbol from Bybit. p_symbol: Trading pair (e.g., 'BTCUSDT').
+    """Fetch linear instrument metadata from Bybit public API with bounded retries."""
     try:
         session = _get_session()
-        response = session.get_tickers(category="linear", symbol=p_symbol)
-        tickers = response.get('result', {}).get('list', [])
+        response = _handle_api_call(session.get_instruments_info, category="linear")
+        return list((response or {}).get("result", {}).get("list", []))
+    except Exception as e:
+        M_Log.F_Add_Log("alert", "F_Get_Bybit_Symbol_Info", f"API error: {e}")
+        return []
+
+
+def F_Get_Bybit_Ticker_Info() -> List[Dict[str, Any]]:
+    """Fetch linear ticker snapshots from Bybit public API with bounded retries."""
+    try:
+        session = _get_session()
+        response = _handle_api_call(session.get_tickers, category="linear")
+        return list((response or {}).get("result", {}).get("list", []))
+    except Exception as e:
+        M_Log.F_Add_Log("alert", "F_Get_Bybit_Ticker_Info", f"API error: {e}")
+        return []
+
+
+def F_Get_Symbol() -> Optional[List[Dict[str, Union[str, float]]]]:
+    """Return a list of symbols filtered by quote parity and 24h turnover volume."""
+    settings = M_Bybit.F_Get_Settings()
+    parity = str(settings.get("parity", "USDT")).upper()
+    min_volume = float(settings.get("min_volume", 0) or 0)
+    raw_max_volume = settings.get("max_volume")
+    max_volume = float(raw_max_volume) if raw_max_volume not in (None, "", 0) else None
+
+    try:
+        symbols_info = F_Get_Bybit_Symbol_Info()
+        if not symbols_info:
+            return None
+        tickers = F_Get_Bybit_Ticker_Info()
+        if not tickers:
+            return None
+
+        ticker_dict = {t["symbol"]: t for t in tickers if "symbol" in t}
+        filtered: List[Dict[str, Union[str, float]]] = []
+        for s in symbols_info:
+            symbol = str(s.get("symbol", ""))
+            if not symbol or (parity and not symbol.endswith(parity)):
+                continue
+            if s.get("status") and s.get("status") != "Trading":
+                continue
+            ticker = ticker_dict.get(symbol)
+            if not ticker:
+                continue
+            volume = float(ticker.get("turnover24h", 0) or 0)
+            if volume < min_volume:
+                continue
+            if max_volume is not None and max_volume > 0 and volume > max_volume:
+                continue
+            filtered.append({"symbol": symbol, "volume": volume})
+        return filtered
+    except Exception as e:
+        M_Log.F_Add_Log("error", "F_Get_Symbol", str(e))
+        return []
+
+
+def F_Get_Klines(
+    symbol: str,
+    period: str,
+    limit: int = 300,
+) -> Optional[Dict[str, List[Any]]]:
+    """Fetch chronological OHLCV klines in a single HTTP request per symbol/period."""
+    try:
+        session = _get_session()
+        response = _handle_api_call(
+            session.get_kline,
+            category="linear",
+            symbol=symbol,
+            interval=str(period),
+            limit=limit,
+        )
+        kline_list = list((response or {}).get("result", {}).get("list", []))
+        if not kline_list:
+            return {
+                "timestamps": [],
+                "opens": [],
+                "highs": [],
+                "lows": [],
+                "closes": [],
+                "volumes": [],
+            }
+
+        # Bybit V5 returns newest-first; reverse to chronological (Oldest -> Newest)
+        ordered = list(reversed(kline_list))
+        return {
+            "timestamps": [int(item[0]) for item in ordered],
+            "opens": [float(item[1]) for item in ordered],
+            "highs": [float(item[2]) for item in ordered],
+            "lows": [float(item[3]) for item in ordered],
+            "closes": [float(item[4]) for item in ordered],
+            "volumes": [float(item[5]) for item in ordered],
+        }
+    except Exception as e:
+        M_Log.F_Add_Log("alert", "F_Get_Klines", f"Network error ({symbol}/{period}): {e}")
+        return None
+
+
+def F_Get_Close(p_symbol: str, p_period: str, limit: int = 300) -> List[float]:
+    """Return chronological closing prices for a symbol/period."""
+    klines = F_Get_Klines(p_symbol, p_period, limit=limit)
+    return list(klines.get("closes", [])) if klines else []
+
+
+def F_Get_High(p_symbol: str, p_period: str, limit: int = 300) -> List[float]:
+    """Return chronological high prices for a symbol/period."""
+    klines = F_Get_Klines(p_symbol, p_period, limit=limit)
+    return list(klines.get("highs", [])) if klines else []
+
+
+def F_Get_Low(p_symbol: str, p_period: str, limit: int = 300) -> List[float]:
+    """Return chronological low prices for a symbol/period."""
+    klines = F_Get_Klines(p_symbol, p_period, limit=limit)
+    return list(klines.get("lows", [])) if klines else []
+
+
+def F_Get_Volume(p_symbol: str) -> float:
+    """Return 24h turnover volume for a symbol from Bybit."""
+    try:
+        session = _get_session()
+        response = _handle_api_call(session.get_tickers, category="linear", symbol=p_symbol)
+        tickers = (response or {}).get("result", {}).get("list", [])
         if tickers:
-            return float(tickers[0].get('turnover24h', 0))
+            return float(tickers[0].get("turnover24h", 0) or 0)
         return 0.0
     except Exception as e:
-        M_Log.F_Add_Log('error', 'F_Get_Volume', str(e))
+        M_Log.F_Add_Log("error", "F_Get_Volume", str(e))
         return 0.0

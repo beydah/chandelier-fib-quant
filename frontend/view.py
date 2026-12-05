@@ -1,20 +1,32 @@
 # ----- HEADER --------------------------------------------------
 # File: view.py
-# Description: Auto-generated header for structural compliance.
+# Description: PyQt6 main window UI layout and stylesheet definitions.
 
 # ----- LIBRARY --------------------------------------------------
 
-from PyQt6.QtCore import QTimer as L_Timer, Qt as L_Qt, QDate as L_Date
-from PyQt6.QtWidgets import (
-    QWidget as L_Widget, QVBoxLayout as L_V_Box_Layout, QTabWidget as L_Tab_Widget, QLabel as L_Label, QPushButton as L_Push_Button,
-    QTableWidget as L_Table_Widget, QGridLayout as L_Grid_Layout, QFormLayout as L_Form_Layout, QLineEdit as L_Line_Edit, QHeaderView as L_Header_View,
-    QDateEdit as L_Date_Edit, QProgressBar as L_Progress_Bar, QTextEdit as L_Text_Edit, QGroupBox as L_Group_Box,
-    QHBoxLayout as L_H_Box_Layout, QCheckBox as L_Check_Box, QComboBox as L_Combo_Box
-)
-
-from PyQt6.QtGui import QIcon as L_Icon, QFont as L_Font
-import sys as L_SYS
 import os as L_OS
+import sys as L_SYS
+
+from PyQt6.QtCore import QDate as L_Date, Qt as L_Qt, QTimer as L_Timer
+from PyQt6.QtGui import QFont as L_Font, QIcon as L_Icon
+from PyQt6.QtWidgets import (
+    QCheckBox as L_Check_Box,
+    QComboBox as L_Combo_Box,
+    QDateEdit as L_Date_Edit,
+    QFormLayout as L_Form_Layout,
+    QGridLayout as L_Grid_Layout,
+    QGroupBox as L_Group_Box,
+    QHBoxLayout as L_H_Box_Layout,
+    QHeaderView as L_Header_View,
+    QLabel as L_Label,
+    QLineEdit as L_Line_Edit,
+    QProgressBar as L_Progress_Bar,
+    QPushButton as L_Push_Button,
+    QTableWidget as L_Table_Widget,
+    QTabWidget as L_Tab_Widget,
+    QVBoxLayout as L_V_Box_Layout,
+    QWidget as L_Widget,
+)
 
 from backend.core import config as M_Bybit
 
@@ -23,6 +35,7 @@ from backend.core import config as M_Bybit
 L_SYS.path.append(L_OS.path.dirname(L_OS.path.dirname(L_OS.path.abspath(__file__))))
 
 # ----- CLASS --------------------------------------------------
+
 
 class C_Ui_Main_Window(object):
     def F_Setup_Ui(self, p_main_window):
@@ -62,9 +75,20 @@ class C_Ui_Main_Window(object):
         activity_layout = L_V_Box_Layout(activity_group)
         self.activityTable = L_Table_Widget()
         self.activityTable.setColumnCount(10)
-        self.activityTable.setHorizontalHeaderLabels([
-            "Symbol", "Volume", "Period", "Price", "Pattern", "Fib(0.0)", "Fib(0.01)", "Fib(0.236)", "Fib(0.382)", "Fib(1.0)"
-        ])
+        self.activityTable.setHorizontalHeaderLabels(
+            [
+                "Symbol",
+                "Volume",
+                "Period",
+                "Price",
+                "Pattern",
+                "Fib(0.0)",
+                "Fib(0.01)",
+                "Fib(0.236)",
+                "Fib(0.382)",
+                "Fib(1.0)",
+            ]
+        )
 
         self.activityTable.horizontalHeader().setSectionResizeMode(L_Header_View.ResizeMode.Stretch)
         self.activityTable.setMaximumHeight(120)
@@ -79,8 +103,14 @@ class C_Ui_Main_Window(object):
         self.foundSignalsLabel = L_Label("Signals Found: 0")
         self.currentSymbolLabel = L_Label("Current Symbol: -")
         self.scanProgressLabel = L_Label("Progress: %0")
-        for label in [self.totalSymbolsLabel, self.scannedSymbolsLabel, self.remainingSymbolsLabel, 
-                     self.foundSignalsLabel, self.currentSymbolLabel, self.scanProgressLabel]:
+        for label in [
+            self.totalSymbolsLabel,
+            self.scannedSymbolsLabel,
+            self.remainingSymbolsLabel,
+            self.foundSignalsLabel,
+            self.currentSymbolLabel,
+            self.scanProgressLabel,
+        ]:
             label.setFont(L_Font("Segoe UI", 10))
             stats_layout.addWidget(label)
 
@@ -131,8 +161,11 @@ class C_Ui_Main_Window(object):
         layout = L_Form_Layout(self.settingsTab)
         self.settings_inputs = {}
         setting_keys = [
-            "parity", "min_leverage", "min_volume", 
-            "zigzag_period", "wait_time"
+            "parity",
+            "min_leverage",
+            "min_volume",
+            "zigzag_period",
+            "wait_time",
         ]
 
         for key in setting_keys:
@@ -151,10 +184,12 @@ class C_Ui_Main_Window(object):
         self.settings_timer.start(3000)
 
     def F_Update_Settings_From_Model(self):
-        if self._settings_updating: return
+        if self._settings_updating:
+            return
         settings = M_Bybit.F_Get_Settings()
         for key in ["parity", "min_leverage", "min_volume", "zigzag_period", "wait_time"]:
-            if key in self.settings_inputs: self.settings_inputs[key].setText(str(settings.get(key, "")))
+            if key in self.settings_inputs:
+                self.settings_inputs[key].setText(str(settings.get(key, "")))
 
         for period_key in ["period_1", "period_2"]:
             if period_key in self.settings_inputs:
@@ -165,7 +200,8 @@ class C_Ui_Main_Window(object):
                     combo.addItem(value)
                     idx = combo.findText(value)
 
-                if idx != -1: combo.setCurrentIndex(idx)
+                if idx != -1:
+                    combo.setCurrentIndex(idx)
 
     def F_Create_Users_Tab(self):
         self.usersTab = L_Widget()
@@ -310,5 +346,4 @@ class C_Ui_Main_Window(object):
                 color: #f39c12; /* Yellow - Waiting */
             }
         """
-        p_app.setStyleSheet(stylesheet) 
-        
+        p_app.setStyleSheet(stylesheet)

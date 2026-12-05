@@ -1,6 +1,6 @@
 # ----- HEADER --------------------------------------------------
 # File: signal_queue.py
-# Description: Auto-generated header for structural compliance.
+# Description: Thread-safe queue bridging scanner signals to GUI and headless consumers.
 
 # ----- LIBRARY --------------------------------------------------
 
@@ -8,4 +8,4 @@ import queue as L_Que
 
 # ----- VARIABLE --------------------------------------------------
 
-Signal_Que = L_Que.Queue() 
+Signal_Que = L_Que.Queue()

@@ -1,0 +1,58 @@
+# Security Policy
+
+## Secret Boundary & Data Hygiene
+
+- **Environment-Only Credentials**: `BYBIT_MAIN_API_KEY`, `BYBIT_MAIN_SECRET_KEY`, `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, and `API_SECRET_KEY` are loaded exclusively from environment variables or `.env` (gitignored). Credentials are never written to SQLite, JSON config files, or source files.
+- **Untracked Runtime Database**: `data/bot_data.db` and SQLite WAL/SHM sidecars (`data/*.db*`) are gitignored and must never be committed to version control.
+- **Keyless Public Operation**: Public Bybit V5 linear market scanning (`get_instruments_info`, `get_tickers`, `get_kline`) operates without API keys; order execution is not implemented in this scanner.
+
+---
+
+## Database & SQL Injection Prevention
+
+- **Allowlisted Key-Value Tables**: `backend/core/database.py` restricts `kv_get`, `kv_set`, and `kv_get_all` via `ALLOWED_KV_TABLES = frozenset({"settings", "messages"})`. Any table name outside this allowlist raises `ValueError` before reaching SQLite.
+- **Static Query Mapping & Parameterized SQL**: All queries use pre-defined statement templates (`_KV_SELECT_ONE`, `_KV_UPSERT`, `_KV_SELECT_ALL`) and parameterized `?` placeholders.
+
+---
+
+## Control-Plane Authentication
+
+- **Constant-Time Guard**: `backend/api/routes.py` (`is_valid_api_token` / `verify_api_key`) validates `X-API-Key` or `Authorization: Bearer <token>` against `API_SECRET_KEY` using `secrets.compare_digest` to prevent timing side-channel attacks.
+- **Protected Surfaces**: When `API_SECRET_KEY` is configured, authentication is enforced across:
+  - All 14 `/api/v1/*` routes (`api_router` dependency)
+  - Prometheus metrics (`GET /metrics`)
+  - The mounted Streamable HTTP MCP server (`/mcp` via `MCPAuthMiddleware` ASGI wrapper in `backend/api/app.py`)
+- **Health Endpoints**: `/health/live` and `/health/ready` remain unauthenticated for container orchestrator liveness/readiness probes and expose no secrets.
+- **Explicit CORS Policy**: `CORS_ORIGINS` defaults to `http://localhost:3000,http://127.0.0.1:3000` with explicit allowed methods and headers (`Authorization`, `Content-Type`, `X-API-Key`).
+
+---
+
+## Input Validation (`422` Regex Guards)
+
+`backend/api/routes.py` and `backend/mcp/server.py` enforce strict input validation before any downstream market or database call:
+- **Symbols**: `^[A-Z0-9]{2,20}$` (rejects path traversal, whitespace, or SQL metacharacters with HTTP `422` in FastAPI or `ValueError` in MCP).
+- **Intervals**: Exact match against `^(1|3|5|15|30|60|120|240|360|720|D|W|M|1m|3m|5m|15m|30m|1h|2h|4h|6h|12h|1d|1w)$`.
+- **Parity**: `^[A-Z0-9]{2,10}$` on `PUT /api/v1/settings`.
+
+---
+
+## Container Hardening
+
+- The root `Dockerfile` runs under a dedicated unprivileged system user (`USER appuser`, home `/home/appuser`) with ownership scoped to `/app`.
+- Only minimal runtime OS packages (`curl` for `HEALTHCHECK`) are installed in `python:3.12-slim`.
+
+---
+
+## Supported Versions & Vulnerability Reporting
+
+| Branch / Release | Security Updates |
+| :--------------- | :--------------- |
+| `main` (`0.2.x`) | Supported |
+| `< 0.2.0` | Unsupported |
+
+To report a security vulnerability privately, please **do not open a public GitHub issue** with exploit details. Instead, use GitHub **Private Vulnerability Reporting** on `https://github.com/beydah/ByBit-Scanner-Bot/security/advisories/new` (or contact the repository maintainer via GitHub profile `@beydah`). Please include:
+- Affected component, endpoint, or file path
+- Minimal reproduction steps or proof-of-concept
+- Potential impact and suggested mitigation if known
+
+We aim to acknowledge reports within **72 hours** and provide a remediation timeline after triage.
