@@ -57,14 +57,14 @@ pip-audit -r requirements.txt
 PYTHONPATH=src pytest -v tests
 ```
 - **Zero-Warning Requirement**: Every test in `tests/` must pass with **0 warnings** (`-W error` compatible; do not suppress new deprecation warnings globally).
-- All tests must be deterministic and offline-safe (mock Bybit REST/Gemini calls; use `tmp_path` SQLite databases and loopback WebSockets).
+- All tests must be deterministic and offline-safe (mock Bybit REST, Gemini, and `ccxt.async_support` calls; use `tmp_path` SQLite databases and loopback WebSockets).
 - Respect package boundaries: `src/bybit_scanner/interfaces/mcp/server.py` must never import `bybit_scanner.interfaces.api`.
 
 ### 5. Next.js Production Build
 ```bash
 npm --prefix web run build
 ```
-- Must compile cleanly without TypeScript or Next.js bundler errors.
+- Must compile cleanly without TypeScript or Next.js bundler errors across all 5 views.
 
 ---
 
@@ -72,7 +72,7 @@ npm --prefix web run build
 
 - **Branching**: Branch from `main` using descriptive names (`feat/...`, `fix/...`, `docs/...`, `test/...`).
 - **Scope**: Keep commits focused and free of generated artifacts (`.env`, `data/*.db*`, `web/.next/`, `*.log`).
-- **Package Layout**: Keep application code inside `src/bybit_scanner/` with zero `.py` or `.md` files in the repository root.
+- **Package Layout**: Keep application code inside `src/bybit_scanner/` (`core`, `domain`, `execution`, `integrations`, `market`, `strategy`, `interfaces`) with zero `.py` or `.md` files in the repository root.
 - **Documentation**: Keep the canonical 5-file layout in `docs/` (`README.md`, `ARCHITECTURE.md`, `DEPLOYMENT.md`, `CONTRIBUTING.md`, `SECURITY.md`).
 - **Language**: All code, comments, tests, and documentation must be written in English.
 - **License**: By submitting a contribution, you agree that your work is licensed under the [MIT License](../LICENSE).

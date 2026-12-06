@@ -1,4 +1,4 @@
-"""Capture UI showcase screenshots and render the 4-scene HyperFrames promo GIF."""
+"""Capture 5 UI showcase screenshots and render the 5-scene HyperFrames promo GIF."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ PORT = 3220
 BASE_URL = f"http://{HOST}:{PORT}"
 
 FPS = 15
-DURATION_SEC = 12.6
-TOTAL_FRAMES = 189  # 12.6s * 15fps
+DURATION_SEC = 13.0
+TOTAL_FRAMES = 195  # 13.0s * 15fps
 MAX_GIF_BYTES = 8 * 1024 * 1024
 
 SCREENSHOT_SPECS: Sequence[tuple[str, str, str]] = (
@@ -36,6 +36,7 @@ SCREENSHOT_SPECS: Sequence[tuple[str, str, str]] = (
     ("nav-inspector", "view-inspector", "02-zigzag-fibonacci-inspector.png"),
     ("nav-backtest", "view-backtest", "03-non-repainting-backtest.png"),
     ("nav-telemetry", "view-telemetry", "04-streams-telemetry-settings.png"),
+    ("nav-execution", "view-execution", "05-multi-exchange-execution.png"),
 )
 
 
@@ -77,7 +78,7 @@ def wait_for_view_ready(page: Page, view_testid: str) -> None:
 
 
 def capture_screenshots(page: Page) -> list[Path]:
-    """Capture the 4 canonical 1440x900 dark-mode UI screenshots."""
+    """Capture the 5 canonical 1440x900 dark-mode UI screenshots."""
     SHOWCASE_DIR.mkdir(parents=True, exist_ok=True)
     page.set_viewport_size({"width": 1440, "height": 900})
     page.goto(BASE_URL, wait_until="networkidle")
@@ -99,13 +100,13 @@ def _encode_png_b64(path: Path) -> str:
 
 
 def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
-    """Build a self-contained 1280x720 seekable HyperFrames HTML narrative."""
+    """Build a self-contained 1280x720 seekable 5-scene HyperFrames HTML narrative."""
     img_data = [_encode_png_b64(p) for p in screenshot_paths]
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Bybit Scanner V5 Linear Showcase</title>
+<title>Bybit Scanner V5 Linear &amp; CCXT Execution Showcase</title>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{
@@ -274,16 +275,16 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    gap: 12px;
+    gap: 10px;
   }}
   .stepper-card {{
     border-radius: 10px;
     border: 1px solid #27272a;
     background: #111113;
-    padding: 12px;
+    padding: 10px 11px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 5px;
   }}
   .stepper-eyebrow {{
     font-size: 10px;
@@ -295,10 +296,10 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
   .step-item {{
     border-radius: 7px;
     border: 1px solid transparent;
-    padding: 8px 10px;
+    padding: 6px 9px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
   }}
   .step-item.active {{
     border-color: rgba(16, 185, 129, 0.45);
@@ -308,7 +309,7 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
     color: #71717a;
   }}
@@ -316,7 +317,7 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
     color: #f4f4f5;
   }}
   .step-num {{
-    font-size: 10.5px;
+    font-size: 10px;
     color: #52525b;
   }}
   .step-item.active .step-num {{
@@ -340,7 +341,7 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
     border-radius: 10px;
     border: 1px solid #27272a;
     background: #111113;
-    padding: 14px;
+    padding: 13px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -350,42 +351,42 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: #34d399;
-    margin-bottom: 6px;
+    margin-bottom: 5px;
   }}
   .detail-title {{
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
     letter-spacing: -0.02em;
     color: #fafafa;
-    margin-bottom: 8px;
+    margin-bottom: 7px;
     line-height: 1.25;
   }}
   .detail-body {{
-    font-size: 12px;
-    line-height: 1.5;
+    font-size: 11.5px;
+    line-height: 1.45;
     color: #a1a1aa;
   }}
   .kpi-grid {{
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 8px;
-    margin-top: 12px;
+    margin-top: 10px;
   }}
   .kpi-box {{
     border-radius: 8px;
     border: 1px solid #27272a;
     background: #18181b;
-    padding: 9px 10px;
+    padding: 8px 10px;
   }}
   .kpi-label {{
-    font-size: 9.5px;
+    font-size: 9px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: #71717a;
-    margin-bottom: 3px;
+    margin-bottom: 2px;
   }}
   .kpi-val {{
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 600;
     color: #34d399;
   }}
@@ -393,9 +394,9 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
     border-radius: 8px;
     border: 1px solid rgba(16, 185, 129, 0.35);
     background: #09090b;
-    padding: 10px 11px;
-    font-size: 11px;
-    line-height: 1.45;
+    padding: 9px 10px;
+    font-size: 10.5px;
+    line-height: 1.4;
     color: #d4d4d8;
   }}
 
@@ -422,7 +423,7 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
   .time-label {{
     font-size: 10.5px;
     color: #71717a;
-    width: 90px;
+    width: 96px;
     text-align: right;
   }}
 </style>
@@ -434,12 +435,12 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
         <div class="brand-mark mono">BV5</div>
         <div class="brand-title">
           Bybit Scanner Bot
-          <span class="brand-sub mono">· V5 Linear Control Plane</span>
+          <span class="brand-sub mono">· Algorithm v3 &amp; CCXT Execution Plane</span>
         </div>
       </div>
       <div class="status-badge mono" id="top-badge">
         <span class="status-dot"></span>
-        <span>NON-REPAINTING · +10 BAR LAG</span>
+        <span>NON-REPAINTING V3 · PAPER-FIRST GUARDED</span>
       </div>
     </header>
 
@@ -465,13 +466,16 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
           <div class="scene-layer" id="scene-3">
             <img src="data:image/png;base64,{img_data[3]}" alt="Telemetry" />
           </div>
+          <div class="scene-layer" id="scene-4">
+            <img src="data:image/png;base64,{img_data[4]}" alt="Execution" />
+          </div>
           <div class="focus-ring" id="focus-ring"></div>
         </div>
       </main>
 
       <aside class="narrative-rail">
         <div class="stepper-card">
-          <div class="stepper-eyebrow mono">Workflow Tour</div>
+          <div class="stepper-eyebrow mono">Workflow Tour (5 Views)</div>
           <div class="step-item" id="step-0">
             <div class="step-head">
               <span>Live Signal Scanner</span>
@@ -488,23 +492,30 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
           </div>
           <div class="step-item" id="step-2">
             <div class="step-head">
-              <span>Non-Repainting Backtest</span>
+              <span>Non-Repainting v3 Backtest</span>
               <span class="step-num mono">03</span>
             </div>
             <div class="step-bar"><div class="step-bar-fill" id="step-fill-2"></div></div>
           </div>
           <div class="step-item" id="step-3">
             <div class="step-head">
-              <span>Streams &amp; Telemetry</span>
+              <span>Streams, SSE &amp; Telemetry</span>
               <span class="step-num mono">04</span>
             </div>
             <div class="step-bar"><div class="step-bar-fill" id="step-fill-3"></div></div>
+          </div>
+          <div class="step-item" id="step-4">
+            <div class="step-head">
+              <span>Multi-Exchange Execution</span>
+              <span class="step-num mono">05</span>
+            </div>
+            <div class="step-bar"><div class="step-bar-fill" id="step-fill-4"></div></div>
           </div>
         </div>
 
         <div class="detail-card" id="detail-card">
           <div>
-            <div class="detail-eyebrow mono" id="detail-eyebrow">SCENE 01 / 04</div>
+            <div class="detail-eyebrow mono" id="detail-eyebrow">SCENE 01 / 05</div>
             <div class="detail-title" id="detail-title">Live Scanner &amp; Gemini 3.8 Confluence</div>
             <div class="detail-body" id="detail-body">
               Concurrent 184-symbol Bybit V5 perpetual sweep with sequential 5-step AxB validation.
@@ -531,32 +542,32 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
       <div class="progress-track">
         <div class="progress-fill" id="progress-fill"></div>
       </div>
-      <div class="time-label mono" id="time-label">00.0s / 12.6s</div>
+      <div class="time-label mono" id="time-label">00.0s / 13.0s</div>
     </footer>
   </div>
 
 <script>
 (function() {{
   const TOTAL = {DURATION_SEC};
-  const SCENE_DUR = TOTAL / 4; // 3.15s per scene
-  const TRANSITION = 0.25;
+  const SCENE_DUR = TOTAL / 5; // 2.60s per scene
+  const TRANSITION = 0.22;
 
   const SCENES = [
     {{
       url: "localhost:3220 · /scanner",
       tag: "342 MS SWEEP",
-      eyebrow: "SCENE 01 / 04 · SIGNAL BLOTTER",
+      eyebrow: "SCENE 01 / 05 · SIGNAL BLOTTER",
       title: "Live Scanner & Gemini 3.8 Confluence",
-      body: "Sweeps 184 linear perpetuals concurrently and scores HH-LH-HH / LL-LH-LL setups.",
+      body: "Sweeps 184 linear perpetuals concurrently, checks 4H ADX regime, and routes setups to Execution.",
       kpi1Label: "SYMBOLS", kpi1Val: "184 / 184",
       kpi2Label: "CONFIDENCE", kpi2Val: "91%",
-      callout: "Gemini 3.8 Flash verifies all 5 sequential AxB Fibonacci chain touches before alert.",
+      callout: "Gemini 3.8 Flash verifies sequential AxB Fib confluence before alert or ticket routing.",
       ring: {{ left: 650, top: 82, width: 238, height: 392 }}
     }},
     {{
       url: "localhost:3220 · /inspector",
       tag: "ZIGZAG PERIOD 10",
-      eyebrow: "SCENE 02 / 04 · FIBONACCI MATRIX",
+      eyebrow: "SCENE 02 / 05 · FIBONACCI MATRIX",
       title: "ZigZag & Fibonacci Retracement Inspector",
       body: "Maps confirmed swing anchors A, X, and B to 0.382-1.272 retracement and stop zones.",
       kpi1Label: "SWING SPAN", kpi1Val: "2.02%",
@@ -566,25 +577,36 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
     }},
     {{
       url: "localhost:3220 · /backtest",
-      tag: "90D LINEAR REPLAY",
-      eyebrow: "SCENE 03 / 04 · CONFIRMATION LAG",
-      title: "Non-Repainting Backtest Lab",
-      body: "Enforces +10-bar pivot confirmation lag, 5.5 bps taker fee, and 3.0 bps slippage.",
-      kpi1Label: "NET RETURN", kpi1Val: "+38.4%",
-      kpi2Label: "PROFIT FACTOR", kpi2Val: "1.86",
-      callout: "Separates realistic confirmation-lagged equity from naive look-ahead ZigZag bias.",
+      tag: "V3 SMART DELAYED + 4H ADX",
+      eyebrow: "SCENE 03 / 05 · CAUSAL V3 ENGINE",
+      title: "Algorithm v3 Non-Repainting Backtest",
+      body: "Enforces +10-bar lag, 4H ADX(14) gate, descending buy-delay, +1.5R BE & 3.2x ATR Chandelier.",
+      kpi1Label: "NET RETURN", kpi1Val: "+44.2%",
+      kpi2Label: "PROFIT FACTOR", kpi2Val: "2.08",
+      callout: "Separates causal 4-fold IS/OOS walk-forward equity from naive look-ahead ZigZag bias.",
       ring: {{ left: 108, top: 84, width: 780, height: 318 }}
     }},
     {{
       url: "localhost:3220 · /telemetry",
-      tag: "PROMETHEUS /METRICS",
-      eyebrow: "SCENE 04 / 04 · OBSERVABILITY",
-      title: "Streams, Telemetry & Hardening",
-      body: "Tracks Bybit V5 WebSocket heartbeats, 9 scanner_* Prometheus metrics, and .env guards.",
+      tag: "13 METRICS · WS WARM-UP",
+      eyebrow: "SCENE 04 / 05 · OBSERVABILITY",
+      title: "Streams, SSE & Prometheus Telemetry",
+      body: "Tracks REST WS warm-up buffers, EventSource SSE push, and 13 scanner_* Prometheus metrics.",
       kpi1Label: "WS PONG RTT", kpi1Val: "38 ms",
-      kpi2Label: "GUARDS", kpi2Val: "4 / 4 PASS",
-      callout: "Zero-secret .env boundary keeps exchange & Telegram credentials out of SQLite.",
+      kpi2Label: "PROMETHEUS", kpi2Val: "13 METRICS",
+      callout: "Zero-secret .env boundary isolates exchange keys and Telegram tokens from SQLite WAL.",
       ring: {{ left: 108, top: 386, width: 780, height: 168 }}
+    }},
+    {{
+      url: "localhost:3220 · /execution",
+      tag: "8 FEATURED · 100+ CCXT",
+      eyebrow: "SCENE 05 / 05 · EXECUTION ROUTER",
+      title: "CCXT Multi-Exchange Bracket Execution",
+      body: "Routes idempotent swap/spot bracket orders across 8 featured venues & 100+ CCXT exchanges.",
+      kpi1Label: "MODE LOCK", kpi1Val: "PAPER SAFE",
+      kpi2Label: "CCXT VENUES", kpi2Val: "100+ IDs",
+      callout: "RiskGuard enforces LIVE_TRADING_CONFIRMED=true, max notional, and daily-loss breakers.",
+      ring: {{ left: 108, top: 56, width: 780, height: 224 }}
     }}
   ];
 
@@ -593,14 +615,14 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
 
   window.__seek = function(t) {{
     const time = clamp(Number(t) || 0, 0, TOTAL);
-    const idx = Math.min(3, Math.floor(time / SCENE_DUR));
+    const idx = Math.min(4, Math.floor(time / SCENE_DUR));
     const localT = time - idx * SCENE_DUR;
 
     document.getElementById("progress-fill").style.width = ((time / TOTAL) * 100).toFixed(2) + "%";
     document.getElementById("time-label").textContent =
       time.toFixed(1).padStart(4, "0") + "s / " + TOTAL.toFixed(1) + "s";
 
-    for (let i = 0; i < 4; i++) {{
+    for (let i = 0; i < 5; i++) {{
       const el = document.getElementById("scene-" + i);
       const stepEl = document.getElementById("step-" + i);
       const fillEl = document.getElementById("step-fill-" + i);
@@ -641,8 +663,8 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
     document.getElementById("callout-box").textContent = s.callout;
 
     const ringAlpha =
-      clamp((localT - 0.35) / 0.25, 0, 1) *
-      (1 - clamp((localT - 2.85) / 0.25, 0, 1));
+      clamp((localT - 0.30) / 0.22, 0, 1) *
+      (1 - clamp((localT - 2.35) / 0.22, 0, 1));
     const ring = document.getElementById("focus-ring");
     ring.style.left = s.ring.left + "px";
     ring.style.top = s.ring.top + "px";
@@ -660,7 +682,7 @@ def build_hyperframes_html(screenshot_paths: Sequence[Path]) -> str:
 
 
 def render_promo_gif(page: Page, screenshot_paths: Sequence[Path]) -> tuple[Path, int, int]:
-    """Render 189 seekable frames -> MP4 -> 2-pass Lanczos palette GIF + contact sheet."""
+    """Render 195 seekable frames -> MP4 -> 2-pass Lanczos palette GIF + contact sheet."""
     if not FFMPEG_EXE.exists():
         raise FileNotFoundError(f"FFmpeg executable not found: {FFMPEG_EXE}")
 
@@ -686,7 +708,7 @@ def render_promo_gif(page: Page, screenshot_paths: Sequence[Path]) -> tuple[Path
         palette_path = tmp_dir / "palette.png"
         gif_path = SHOWCASE_DIR / "scanner-showcase.gif"
 
-        # Step 1: Encode exact 15fps MP4 from the 189 captured PNG frames
+        # Step 1: Encode exact 15fps MP4 from the 195 captured PNG frames
         subprocess.run(  # nosec B603
             [
                 str(FFMPEG_EXE),
@@ -762,7 +784,7 @@ def render_promo_gif(page: Page, screenshot_paths: Sequence[Path]) -> tuple[Path
                 "-i",
                 str(gif_path),
                 "-vf",
-                "select='not(mod(n,31))',scale=480:270:flags=lanczos,tile=3x2",
+                "select='not(mod(n,33))',scale=480:270:flags=lanczos,tile=3x2",
                 "-frames:v",
                 "1",
                 str(CONTACT_SHEET_PATH),
@@ -778,7 +800,7 @@ def render_promo_gif(page: Page, screenshot_paths: Sequence[Path]) -> tuple[Path
 
 
 def main() -> int:
-    """Start the local Next.js production server, capture PNGs and GIF, then clean up."""
+    """Start the local Next.js production server, capture 5 PNGs and GIF, then clean up."""
     if not NEXT_BIN.exists():
         print(f"Missing Next.js binary: {NEXT_BIN}", file=sys.stderr)
         return 1

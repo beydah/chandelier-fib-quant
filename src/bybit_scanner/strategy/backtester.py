@@ -1,4 +1,4 @@
-"""Causal non-repainting O(N * W) sliding-window backtester for ZigZag-Fibonacci v1/v2 + MTF."""
+"""Causal non-repainting O(N * W) sliding-window backtester for ZigZag-Fibonacci v1/v2/v3 + MTF/Regime."""
 
 from __future__ import annotations
 
@@ -7,13 +7,16 @@ import random
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .mtf_confluence import align_htf_biases_for_ltf, passes_mtf_filter
+from .regime import align_macro_regimes_for_ltf, compute_adx, passes_regime_gate
 from .zigzag_fib import (
     compute_atr,
     compute_ema,
     evaluate_long_signal_v1,
     evaluate_long_signal_v2,
+    evaluate_long_signal_v3,
     evaluate_short_signal_v1,
     evaluate_short_signal_v2,
+    evaluate_short_signal_v3,
     normalize_candles,
 )
 
@@ -297,7 +300,7 @@ def run_zigzag_fib_backtest(
     allow_long: bool = True,
     allow_short: bool = True,
     max_bars_in_trade: Optional[int] = None,
-    strategy_version: str = "v2",
+    strategy_version: str = "v3",
     mtf_enabled: bool = False,
     htf_candles: Any = None,
     ltf_interval_ms: int = 900_000,
@@ -307,6 +310,17 @@ def run_zigzag_fib_backtest(
     trailing_stop: bool = True,
     max_setup_age_bars: int = 40,
     lookback_window: Optional[int] = None,
+    breakeven_r: Optional[float] = None,
+    chandelier_atr_mult: Optional[float] = None,
+    delayed_entry: Optional[bool] = None,
+    trailing_entry_offset_pct: float = 0.003,
+    entry_delay_bars: int = 3,
+    macro_regime_enabled: Optional[bool] = None,
+    macro_candles: Optional[Any] = None,
+    macro_interval_ms: int = 14_400_000,
+    adx_min: float = 18.0,
+    min_atr_pct: float = 0.0015,
+    max_atr_pct: float = 0.08,
 ) -> Dict[str, Any]:
     """
     Run a fast O(N * W) causal, non-repainting ZigZag-Fibonacci backtest.
@@ -314,20 +328,31 @@ def run_zigzag_fib_backtest(
     Guarantees:
     - Bounded lookback window max(260, zigzag_period * 12) ending at bar t.
     - Pivot b_idx is strictly confirmed at t >= b_idx + zigzag_period.
-    - Causal MTF alignment when mtf_enabled=True (zero future HTF leakage).
+    - Causal MTF and 4H macro regime alignment (zero future HTF/macro leakage).
     - Conservative intrabar ordering: stop_loss checked before take_profit.
-    - Trailing stop (when True): +1.0R breakeven lock + 2.2 * ATR14 ratchet stop
+    - Trailing stop (when True): +breakeven_r lock + chandelier_atr_mult * ATR14 ratchet
       updated only after bar t's exit check so it governs bar t + 1 causally.
+    - Delayed trailing entry (when enabled): pending confirmation trigger with invalidation
+      and ratcheting over up to `entry_delay_bars` bars.
     """
     if zigzag_period <= 0:
         raise ValueError("zigzag_period must be positive")
     if initial_capital <= 0:
         raise ValueError("initial_capital must be positive")
     version = strategy_version.lower().strip()
-    if version not in ("v1", "v2"):
+    if version not in ("v1", "v2", "v3"):
         raise ValueError(f"Unsupported strategy_version: {strategy_version!r}")
 
-    _, highs, lows, closes, _, timestamps = normalize_candles(candles)
+    eff_breakeven_r = float(breakeven_r) if breakeven_r is not None else (1.5 if version == "v3" else 1.0)
+    eff_chandelier_mult = (
+        float(chandelier_atr_mult) if chandelier_atr_mult is not None else (3.2 if version == "v3" else 2.2)
+    )
+    eff_delayed_entry = bool(delayed_entry) if delayed_entry is not None else (version == "v3")
+    eff_macro_regime_enabled = bool(macro_regime_enabled) if macro_regime_enabled is not None else (version == "v3")
+    eff_delay_bars = max(1, int(entry_delay_bars))
+    eff_offset_pct = max(0.0, float(trailing_entry_offset_pct))
+
+    opens, highs, lows, closes, _, timestamps = normalize_candles(candles)
     n_bars = len(closes)
     if n_bars == 0:
         empty_summary = summarize_trades_and_equity(initial_capital, initial_capital, 0.0, [], [])
@@ -337,6 +362,13 @@ def run_zigzag_fib_backtest(
                 "equity_curve": [],
                 "strategy_version": version,
                 "mtf_enabled": bool(mtf_enabled),
+                "macro_regime_enabled": eff_macro_regime_enabled,
+                "delayed_entry": eff_delayed_entry,
+                "breakeven_r": eff_breakeven_r,
+                "chandelier_atr_mult": eff_chandelier_mult,
+                "trailing_entry_offset_pct": eff_offset_pct,
+                "entry_delay_bars": eff_delay_bars,
+                "adx_min": float(adx_min),
                 "trailing_stop": bool(trailing_stop),
                 "zigzag_period": int(zigzag_period),
                 "fee_bps": float(fee_bps),
@@ -351,7 +383,8 @@ def run_zigzag_fib_backtest(
     size_fraction = max(0.01, min(float(position_size_pct), 1.0))
 
     atr14_all = compute_atr(highs, lows, closes, period=14)
-    ema50_all = compute_ema(closes, 50) if version == "v2" else []
+    ema50_all = compute_ema(closes, 50) if version in ("v2", "v3") else []
+    adx14_all = compute_adx(highs, lows, closes, period=14)["adx"] if version == "v3" else []
     is_high_arr, is_low_arr = _precompute_local_extrema(highs, lows, zigzag_period)
 
     htf_biases: Optional[List[str]] = None
@@ -362,7 +395,7 @@ def run_zigzag_fib_backtest(
             effective_htf = resample_ohlcv_candles(
                 {
                     "timestamp": timestamps,
-                    "open": closes,
+                    "open": opens,
                     "high": highs,
                     "low": lows,
                     "close": closes,
@@ -377,12 +410,132 @@ def run_zigzag_fib_backtest(
             zigzag_period=htf_zigzag_period,
         )
 
+    macro_regimes: Optional[List[Dict[str, Any]]] = None
+    if eff_macro_regime_enabled:
+        effective_macro = macro_candles
+        if effective_macro is None:
+            macro_ratio = max(1, int(macro_interval_ms) // max(1, int(ltf_interval_ms)))
+            effective_macro = resample_ohlcv_candles(
+                {
+                    "timestamp": timestamps,
+                    "open": opens,
+                    "high": highs,
+                    "low": lows,
+                    "close": closes,
+                },
+                group_size=macro_ratio,
+            )
+        macro_regimes = align_macro_regimes_for_ltf(
+            ltf_timestamps=timestamps,
+            macro_candles=effective_macro,
+            ltf_interval_ms=ltf_interval_ms,
+            macro_interval_ms=macro_interval_ms,
+            adx_period=14,
+            adx_min=adx_min,
+        )
+
     equity = float(initial_capital)
     total_fees = 0.0
     trades: List[Dict[str, Any]] = []
     equity_curve: List[float] = []
     traded_swings: set[Tuple[str, int]] = set()
     open_pos: Optional[Dict[str, Any]] = None
+    pending_order: Optional[Dict[str, Any]] = None
+
+    def _open_position(
+        direction: str,
+        pattern: str,
+        entry_bar: int,
+        pivot_b_idx: int,
+        exec_entry: float,
+        stop_loss: float,
+        take_profit: float,
+    ) -> Optional[Dict[str, Any]]:
+        if exec_entry <= 0:
+            return None
+        notional = equity * size_fraction
+        qty = notional / exec_entry
+        if qty <= 0:
+            return None
+        entry_fee = notional * fee_rate
+        initial_risk = max(
+            1e-8,
+            (exec_entry - stop_loss) if direction == "LONG" else (stop_loss - exec_entry),
+        )
+        return {
+            "direction": direction,
+            "pattern": pattern,
+            "entry_bar": entry_bar,
+            "entry_timestamp": timestamps[entry_bar],
+            "pivot_b_idx": pivot_b_idx,
+            "entry_price": exec_entry,
+            "initial_stop_loss": stop_loss,
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
+            "initial_risk": initial_risk,
+            "highest_high": highs[entry_bar],
+            "lowest_low": lows[entry_bar],
+            "qty": qty,
+            "entry_fee": entry_fee,
+        }
+
+    def _process_pending_order(
+        order: Dict[str, Any], bar_idx: int
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        if bar_idx > order["expires_bar"]:
+            return None, None
+
+        direction = order["direction"]
+        stop_loss = float(order["stop_loss"])
+        take_profit = float(order["take_profit"])
+        trigger_price = float(order["trigger_price"])
+
+        if direction == "LONG":
+            if lows[bar_idx] <= stop_loss:
+                return None, None
+            if highs[bar_idx] >= trigger_price:
+                raw_fill = max(opens[bar_idx], trigger_price)
+                exec_entry = raw_fill * (1.0 + slippage_rate)
+                risk = exec_entry - stop_loss
+                reward = take_profit - exec_entry
+                if exec_entry >= take_profit or risk <= 0.0 or (reward / risk) < 1.1:
+                    return None, None
+                pos = _open_position(
+                    direction="LONG",
+                    pattern=order["pattern"],
+                    entry_bar=bar_idx,
+                    pivot_b_idx=order["pivot_b_idx"],
+                    exec_entry=exec_entry,
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                )
+                return pos, None
+            order["trigger_price"] = min(trigger_price, closes[bar_idx] * (1.0 + eff_offset_pct))
+        else:
+            if highs[bar_idx] >= stop_loss:
+                return None, None
+            if lows[bar_idx] <= trigger_price:
+                raw_fill = min(opens[bar_idx], trigger_price)
+                exec_entry = raw_fill * (1.0 - slippage_rate)
+                risk = stop_loss - exec_entry
+                reward = exec_entry - take_profit
+                if exec_entry <= take_profit or risk <= 0.0 or (reward / risk) < 1.1:
+                    return None, None
+                pos = _open_position(
+                    direction="SHORT",
+                    pattern=order["pattern"],
+                    entry_bar=bar_idx,
+                    pivot_b_idx=order["pivot_b_idx"],
+                    exec_entry=exec_entry,
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                )
+                return pos, None
+            order["trigger_price"] = max(trigger_price, closes[bar_idx] * (1.0 - eff_offset_pct))
+
+        if bar_idx >= order["expires_bar"]:
+            return None, None
+        return None, order
 
     def _close_position(pos: Dict[str, Any], raw_exit: float, exit_bar: int, exit_reason: str) -> None:
         nonlocal equity, total_fees
@@ -426,6 +579,12 @@ def run_zigzag_fib_backtest(
         )
 
     for t in range(n_bars):
+        # 0. Process pending delayed-entry order on subsequent bars
+        if pending_order is not None and open_pos is None and equity > 0 and t > pending_order["signal_bar"]:
+            filled_pos, pending_order = _process_pending_order(pending_order, t)
+            if filled_pos is not None:
+                open_pos = filled_pos
+
         # 1. Conservative intrabar exit check (stop_loss always evaluated before take_profit)
         if open_pos is not None and t > open_pos["entry_bar"]:
             bars_held = t - open_pos["entry_bar"]
@@ -460,37 +619,53 @@ def run_zigzag_fib_backtest(
                     _close_position(open_pos, closes[t], t, "max_bars")
                     open_pos = None
 
-            # 1b. Update trailing ratchet stop after bar t exit evaluation (applies from bar t + 1)
+            # 1b. Update Chandelier ratchet stop after bar t exit evaluation (applies from bar t + 1)
             if open_pos is not None and trailing_stop:
                 atr_val = atr14_all[t]
                 if open_pos["direction"] == "LONG":
                     if highs[t] > open_pos["highest_high"]:
                         open_pos["highest_high"] = highs[t]
                     peak_r = (open_pos["highest_high"] - open_pos["entry_price"]) / open_pos["initial_risk"]
-                    if peak_r >= 1.0:
-                        candidate = max(open_pos["entry_price"], open_pos["highest_high"] - 2.2 * atr_val)
+                    if peak_r >= eff_breakeven_r:
+                        candidate = max(
+                            open_pos["entry_price"],
+                            open_pos["highest_high"] - eff_chandelier_mult * atr_val,
+                        )
                         if candidate > open_pos["stop_loss"]:
                             open_pos["stop_loss"] = candidate
                 else:
                     if lows[t] < open_pos["lowest_low"]:
                         open_pos["lowest_low"] = lows[t]
                     peak_r = (open_pos["entry_price"] - open_pos["lowest_low"]) / open_pos["initial_risk"]
-                    if peak_r >= 1.0:
-                        candidate = min(open_pos["entry_price"], open_pos["lowest_low"] + 2.2 * atr_val)
+                    if peak_r >= eff_breakeven_r:
+                        candidate = min(
+                            open_pos["entry_price"],
+                            open_pos["lowest_low"] + eff_chandelier_mult * atr_val,
+                        )
                         if candidate < open_pos["stop_loss"]:
                             open_pos["stop_loss"] = candidate
 
         # 2. Causal sliding-window signal evaluation on [win_start : t + 1]
-        if open_pos is None and equity > 0 and t >= zigzag_period * 2 and t < n_bars - 1:
+        if open_pos is None and pending_order is None and equity > 0 and t >= zigzag_period * 2 and t < n_bars - 1:
             htf_bias = htf_biases[t] if htf_biases is not None else "NEUTRAL"
             mtf_long_ok = True if not mtf_enabled else passes_mtf_filter("LONG", htf_bias, allow_neutral_htf)
             mtf_short_ok = True if not mtf_enabled else passes_mtf_filter("SHORT", htf_bias, allow_neutral_htf)
+
+            macro_info = macro_regimes[t] if macro_regimes is not None else {}
+            macro_long_ok = (
+                True if not eff_macro_regime_enabled else passes_regime_gate("LONG", macro_info, min_adx=adx_min)
+            )
+            macro_short_ok = (
+                True if not eff_macro_regime_enabled else passes_regime_gate("SHORT", macro_info, min_adx=adx_min)
+            )
 
             candidates: List[Dict[str, Any]] = []
             win_start = 0 if t + 1 <= window_size else t + 1 - window_size
 
             if version == "v1":
-                if (allow_long and mtf_long_ok) or (allow_short and mtf_short_ok):
+                eff_long_ok = allow_long and mtf_long_ok and macro_long_ok
+                eff_short_ok = allow_short and mtf_short_ok and macro_short_ok
+                if eff_long_ok or eff_short_ok:
                     v1_pivots = _build_window_v1_pivots(
                         highs=highs,
                         lows=lows,
@@ -505,7 +680,7 @@ def run_zigzag_fib_backtest(
                         h_slice = highs[win_start : t + 1]
                         l_slice = lows[win_start : t + 1]
 
-                        if allow_long and mtf_long_ok:
+                        if eff_long_ok:
                             long_sig = evaluate_long_signal_v1(
                                 c_slice, h_slice, l_slice, zigzag_period, pivots=v1_pivots
                             )
@@ -515,7 +690,7 @@ def run_zigzag_fib_backtest(
                                     long_sig["b"]["index"] = global_b
                                     candidates.append(long_sig)
 
-                        if allow_short and mtf_short_ok:
+                        if eff_short_ok:
                             short_sig = evaluate_short_signal_v1(
                                 c_slice, h_slice, l_slice, zigzag_period, pivots=v1_pivots
                             )
@@ -525,15 +700,25 @@ def run_zigzag_fib_backtest(
                                     short_sig["b"]["index"] = global_b
                                     candidates.append(short_sig)
             else:
+                if version == "v3":
+                    atr_pct_t = (atr14_all[t] / closes[t]) if closes[t] > 0 else 0.0
+                    quality_ok = (adx14_all[t] >= adx_min) and (min_atr_pct <= atr_pct_t <= max_atr_pct)
+                else:
+                    quality_ok = True
+
                 can_long = (
                     allow_long
                     and mtf_long_ok
+                    and macro_long_ok
+                    and quality_ok
                     and closes[t] > closes[t - 1]
                     and closes[t] > ema50_all[t]
                 )
                 can_short = (
                     allow_short
                     and mtf_short_ok
+                    and macro_short_ok
+                    and quality_ok
                     and closes[t] < closes[t - 1]
                     and closes[t] < ema50_all[t]
                 )
@@ -554,16 +739,33 @@ def run_zigzag_fib_backtest(
                         l_slice = lows[win_start : t + 1]
 
                         if can_long:
-                            long_sig = evaluate_long_signal_v2(
-                                c_slice,
-                                h_slice,
-                                l_slice,
-                                zigzag_period=zigzag_period,
-                                max_setup_age_bars=max_setup_age_bars,
-                                ema50_value=ema50_all[t],
-                                atr14_value=atr14_all[t],
-                                pivots=pivots,
-                            )
+                            if version == "v3":
+                                long_sig = evaluate_long_signal_v3(
+                                    c_slice,
+                                    h_slice,
+                                    l_slice,
+                                    zigzag_period=zigzag_period,
+                                    max_setup_age_bars=max_setup_age_bars,
+                                    min_adx=adx_min,
+                                    min_atr_pct=min_atr_pct,
+                                    max_atr_pct=max_atr_pct,
+                                    trailing_entry_offset_pct=eff_offset_pct,
+                                    ema50_value=ema50_all[t],
+                                    atr14_value=atr14_all[t],
+                                    adx14_value=adx14_all[t],
+                                    pivots=pivots,
+                                )
+                            else:
+                                long_sig = evaluate_long_signal_v2(
+                                    c_slice,
+                                    h_slice,
+                                    l_slice,
+                                    zigzag_period=zigzag_period,
+                                    max_setup_age_bars=max_setup_age_bars,
+                                    ema50_value=ema50_all[t],
+                                    atr14_value=atr14_all[t],
+                                    pivots=pivots,
+                                )
                             if long_sig.get("signal") == "long":
                                 global_b = win_start + int(long_sig["b"]["index"])
                                 if ("LONG", global_b) not in traded_swings:
@@ -571,16 +773,33 @@ def run_zigzag_fib_backtest(
                                     candidates.append(long_sig)
 
                         if can_short:
-                            short_sig = evaluate_short_signal_v2(
-                                c_slice,
-                                h_slice,
-                                l_slice,
-                                zigzag_period=zigzag_period,
-                                max_setup_age_bars=max_setup_age_bars,
-                                ema50_value=ema50_all[t],
-                                atr14_value=atr14_all[t],
-                                pivots=pivots,
-                            )
+                            if version == "v3":
+                                short_sig = evaluate_short_signal_v3(
+                                    c_slice,
+                                    h_slice,
+                                    l_slice,
+                                    zigzag_period=zigzag_period,
+                                    max_setup_age_bars=max_setup_age_bars,
+                                    min_adx=adx_min,
+                                    min_atr_pct=min_atr_pct,
+                                    max_atr_pct=max_atr_pct,
+                                    trailing_entry_offset_pct=eff_offset_pct,
+                                    ema50_value=ema50_all[t],
+                                    atr14_value=atr14_all[t],
+                                    adx14_value=adx14_all[t],
+                                    pivots=pivots,
+                                )
+                            else:
+                                short_sig = evaluate_short_signal_v2(
+                                    c_slice,
+                                    h_slice,
+                                    l_slice,
+                                    zigzag_period=zigzag_period,
+                                    max_setup_age_bars=max_setup_age_bars,
+                                    ema50_value=ema50_all[t],
+                                    atr14_value=atr14_all[t],
+                                    pivots=pivots,
+                                )
                             if short_sig.get("signal") == "short":
                                 global_b = win_start + int(short_sig["b"]["index"])
                                 if ("SHORT", global_b) not in traded_swings:
@@ -594,39 +813,44 @@ def run_zigzag_fib_backtest(
                 b_idx = int(chosen["b"]["index"])
 
                 if t >= b_idx + zigzag_period:
-                    raw_entry = closes[t]
-                    exec_entry = (
-                        raw_entry * (1.0 + slippage_rate)
-                        if direction == "LONG"
-                        else raw_entry * (1.0 - slippage_rate)
-                    )
-                    notional = equity * size_fraction
-                    qty = notional / exec_entry if exec_entry > 0 else 0.0
-                    entry_fee = notional * fee_rate
                     stop_loss = float(chosen["stop_loss"])
                     take_profit = float(chosen["take_profit"])
-                    initial_risk = max(
-                        1e-8,
-                        (exec_entry - stop_loss) if direction == "LONG" else (stop_loss - exec_entry),
-                    )
-                    if qty > 0:
+                    if eff_delayed_entry:
+                        trigger_price = (
+                            closes[t] * (1.0 + eff_offset_pct)
+                            if direction == "LONG"
+                            else closes[t] * (1.0 - eff_offset_pct)
+                        )
                         traded_swings.add((direction, b_idx))
-                        open_pos = {
+                        pending_order = {
                             "direction": direction,
                             "pattern": chosen.get("pattern", ""),
-                            "entry_bar": t,
-                            "entry_timestamp": timestamps[t],
+                            "signal_bar": t,
+                            "expires_bar": t + eff_delay_bars,
                             "pivot_b_idx": b_idx,
-                            "entry_price": exec_entry,
-                            "initial_stop_loss": stop_loss,
+                            "trigger_price": trigger_price,
                             "stop_loss": stop_loss,
                             "take_profit": take_profit,
-                            "initial_risk": initial_risk,
-                            "highest_high": highs[t],
-                            "lowest_low": lows[t],
-                            "qty": qty,
-                            "entry_fee": entry_fee,
                         }
+                    else:
+                        raw_entry = closes[t]
+                        exec_entry = (
+                            raw_entry * (1.0 + slippage_rate)
+                            if direction == "LONG"
+                            else raw_entry * (1.0 - slippage_rate)
+                        )
+                        new_pos = _open_position(
+                            direction=direction,
+                            pattern=chosen.get("pattern", ""),
+                            entry_bar=t,
+                            pivot_b_idx=b_idx,
+                            exec_entry=exec_entry,
+                            stop_loss=stop_loss,
+                            take_profit=take_profit,
+                        )
+                        if new_pos is not None:
+                            traded_swings.add((direction, b_idx))
+                            open_pos = new_pos
 
         # 3. Record mark-to-market equity
         if open_pos is not None:
@@ -650,6 +874,13 @@ def run_zigzag_fib_backtest(
             "equity_curve": equity_curve,
             "strategy_version": version,
             "mtf_enabled": bool(mtf_enabled),
+            "macro_regime_enabled": eff_macro_regime_enabled,
+            "delayed_entry": eff_delayed_entry,
+            "breakeven_r": eff_breakeven_r,
+            "chandelier_atr_mult": eff_chandelier_mult,
+            "trailing_entry_offset_pct": eff_offset_pct,
+            "entry_delay_bars": eff_delay_bars,
+            "adx_min": float(adx_min),
             "trailing_stop": bool(trailing_stop),
             "zigzag_period": int(zigzag_period),
             "fee_bps": float(fee_bps),

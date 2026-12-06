@@ -36,6 +36,7 @@ def test_clean_root_and_src_package_layout() -> None:
         SRC_PKG,
         SRC_PKG / "core",
         SRC_PKG / "domain",
+        SRC_PKG / "execution",
         SRC_PKG / "integrations",
         SRC_PKG / "strategy",
         SRC_PKG / "market",
@@ -73,7 +74,7 @@ def test_fresh_subprocess_mcp_import_and_cli_walk_forward(tmp_path: Path) -> Non
             (
                 "import asyncio, bybit_scanner.interfaces.mcp.server as s; "
                 "tools = asyncio.run(s.mcp.list_tools()); "
-                "assert len(tools) == 13, f'Expected 13 tools, got {len(tools)}'"
+                "assert len(tools) == 17, f'Expected 17 tools, got {len(tools)}'"
             ),
         ],
         cwd=REPO_ROOT,

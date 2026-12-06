@@ -1,4 +1,4 @@
-"""Pure-Python ZigZag pivot detection, EMA/ATR indicators, Fibonacci geometry, and v1/v2 signal evaluators."""
+"""Pure-Python ZigZag pivot detection, EMA/ATR indicators, Fibonacci geometry, and v1/v2/v3 signal evaluators."""
 
 from __future__ import annotations
 
@@ -747,6 +747,189 @@ def evaluate_short_signal_v2(
     }
 
 
+def _compute_last_adx14(highs: Sequence[float], lows: Sequence[float], closes: Sequence[float]) -> float:
+    """Compute the latest Wilder ADX(14) value via lazy import to avoid circular module loading."""
+    from .regime import compute_adx
+
+    return compute_adx(highs, lows, closes, period=14)["adx"][-1]
+
+
+def _evaluate_signal_v3(
+    direction: str,
+    v2_evaluator: Callable[..., Dict[str, Any]],
+    default_pattern: str,
+    closes: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    zigzag_period: int,
+    max_setup_age_bars: int,
+    min_swing_pct: float,
+    atr_sl_pad: float,
+    tp_fib_extension: float,
+    min_risk_reward: float,
+    min_adx: float,
+    min_atr_pct: float,
+    max_atr_pct: float,
+    trailing_entry_offset_pct: float,
+    ema50_value: Optional[float],
+    atr14_value: Optional[float],
+    adx14_value: Optional[float],
+    pivots: Optional[Sequence[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Evaluate v3 signal by layering local ADX(14), ATR volatility quality, and delayed-entry metadata onto v2."""
+    n = len(closes)
+    if n < 2 or len(highs) != n or len(lows) != n:
+        return {
+            "signal": "none",
+            "version": "v3",
+            "pattern": default_pattern,
+            "reason": "Insufficient or mismatched OHLC",
+        }
+
+    entry = float(closes[-1])
+    atr_val = float(atr14_value) if atr14_value is not None else compute_atr(highs, lows, closes, period=14)[-1]
+    atr_pct = (atr_val / entry) if entry > 0 else 0.0
+    if atr_pct < min_atr_pct:
+        return {
+            "signal": "none",
+            "version": "v3",
+            "pattern": default_pattern,
+            "reason": f"ATR volatility {atr_pct:.5f} below minimum {min_atr_pct:.5f}",
+        }
+    if atr_pct > max_atr_pct:
+        return {
+            "signal": "none",
+            "version": "v3",
+            "pattern": default_pattern,
+            "reason": f"ATR volatility {atr_pct:.5f} exceeds maximum {max_atr_pct:.5f}",
+        }
+
+    adx_val = float(adx14_value) if adx14_value is not None else _compute_last_adx14(highs, lows, closes)
+    if adx_val < min_adx:
+        return {
+            "signal": "none",
+            "version": "v3",
+            "pattern": default_pattern,
+            "reason": f"Local ADX14 {adx_val:.2f} below {min_adx:.2f}",
+        }
+
+    result = v2_evaluator(
+        closes=closes,
+        highs=highs,
+        lows=lows,
+        zigzag_period=zigzag_period,
+        max_setup_age_bars=max_setup_age_bars,
+        min_swing_pct=min_swing_pct,
+        atr_sl_pad=atr_sl_pad,
+        tp_fib_extension=tp_fib_extension,
+        min_risk_reward=min_risk_reward,
+        ema50_value=ema50_value,
+        atr14_value=atr_val,
+        pivots=pivots,
+    )
+    result["version"] = "v3"
+    if result.get("signal") == direction:
+        offset = float(trailing_entry_offset_pct)
+        trigger_mult = (1.0 + offset) if direction == "long" else (1.0 - offset)
+        result["adx14"] = round(adx_val, 4)
+        result["atr_pct"] = round(atr_pct, 6)
+        result["trailing_entry_offset_pct"] = offset
+        result["delayed_entry_trigger"] = round(entry * trigger_mult, 8)
+        result["reason"] = (
+            f"{direction.capitalize()} v3 pullback rebound confirmed with ADX14, "
+            "volatility quality, EMA50, and alternating ZigZag"
+        )
+    return result
+
+
+def evaluate_long_signal_v3(
+    closes: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    zigzag_period: int = 10,
+    max_setup_age_bars: int = 40,
+    min_swing_pct: float = 0.015,
+    atr_sl_pad: float = 0.5,
+    tp_fib_extension: float = 1.0,
+    min_risk_reward: float = 1.5,
+    min_adx: float = 18.0,
+    min_atr_pct: float = 0.0015,
+    max_atr_pct: float = 0.08,
+    trailing_entry_offset_pct: float = 0.003,
+    ema50_value: Optional[float] = None,
+    atr14_value: Optional[float] = None,
+    adx14_value: Optional[float] = None,
+    pivots: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Evaluate v3 Long signal with local ADX(14), ATR volatility quality, and delayed-entry trigger metadata."""
+    return _evaluate_signal_v3(
+        direction="long",
+        v2_evaluator=evaluate_long_signal_v2,
+        default_pattern="HH-HL-HH",
+        closes=closes,
+        highs=highs,
+        lows=lows,
+        zigzag_period=zigzag_period,
+        max_setup_age_bars=max_setup_age_bars,
+        min_swing_pct=min_swing_pct,
+        atr_sl_pad=atr_sl_pad,
+        tp_fib_extension=tp_fib_extension,
+        min_risk_reward=min_risk_reward,
+        min_adx=min_adx,
+        min_atr_pct=min_atr_pct,
+        max_atr_pct=max_atr_pct,
+        trailing_entry_offset_pct=trailing_entry_offset_pct,
+        ema50_value=ema50_value,
+        atr14_value=atr14_value,
+        adx14_value=adx14_value,
+        pivots=pivots,
+    )
+
+
+def evaluate_short_signal_v3(
+    closes: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    zigzag_period: int = 10,
+    max_setup_age_bars: int = 40,
+    min_swing_pct: float = 0.015,
+    atr_sl_pad: float = 0.5,
+    tp_fib_extension: float = 1.0,
+    min_risk_reward: float = 1.5,
+    min_adx: float = 18.0,
+    min_atr_pct: float = 0.0015,
+    max_atr_pct: float = 0.08,
+    trailing_entry_offset_pct: float = 0.003,
+    ema50_value: Optional[float] = None,
+    atr14_value: Optional[float] = None,
+    adx14_value: Optional[float] = None,
+    pivots: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Evaluate v3 Short signal with local ADX(14), ATR volatility quality, and delayed-entry trigger metadata."""
+    return _evaluate_signal_v3(
+        direction="short",
+        v2_evaluator=evaluate_short_signal_v2,
+        default_pattern="LL-LH-LL",
+        closes=closes,
+        highs=highs,
+        lows=lows,
+        zigzag_period=zigzag_period,
+        max_setup_age_bars=max_setup_age_bars,
+        min_swing_pct=min_swing_pct,
+        atr_sl_pad=atr_sl_pad,
+        tp_fib_extension=tp_fib_extension,
+        min_risk_reward=min_risk_reward,
+        min_adx=min_adx,
+        min_atr_pct=min_atr_pct,
+        max_atr_pct=max_atr_pct,
+        trailing_entry_offset_pct=trailing_entry_offset_pct,
+        ema50_value=ema50_value,
+        atr14_value=atr14_value,
+        adx14_value=adx14_value,
+        pivots=pivots,
+    )
+
+
 def evaluate_signals(
     closes: Sequence[float],
     highs: Sequence[float],
@@ -756,10 +939,14 @@ def evaluate_signals(
     allow_long: bool = True,
     allow_short: bool = True,
     max_setup_age_bars: int = 40,
+    min_adx: float = 18.0,
+    min_atr_pct: float = 0.0015,
+    max_atr_pct: float = 0.08,
+    trailing_entry_offset_pct: float = 0.003,
 ) -> Dict[str, Any]:
-    """Evaluate both Long and Short signals for strategy_version ('v1' or 'v2')."""
+    """Evaluate both Long and Short signals for strategy_version ('v1', 'v2', or 'v3')."""
     version = strategy_version.lower().strip()
-    if version not in ("v1", "v2"):
+    if version not in ("v1", "v2", "v3"):
         raise ValueError(f"Unsupported strategy_version: {strategy_version!r}")
 
     candidates: List[Dict[str, Any]] = []
@@ -778,7 +965,7 @@ def evaluate_signals(
                 candidates.append(short_sig)
             else:
                 reasons["short"] = str(short_sig.get("reason", ""))
-    else:
+    elif version == "v2":
         n = len(closes)
         pivots: Optional[List[Dict[str, Any]]] = None
         ema50_val: Optional[float] = None
@@ -812,6 +999,58 @@ def evaluate_signals(
                 max_setup_age_bars=max_setup_age_bars,
                 ema50_value=ema50_val,
                 atr14_value=atr14_val,
+                pivots=pivots,
+            )
+            if short_sig.get("signal") == "short":
+                candidates.append(short_sig)
+            else:
+                reasons["short"] = str(short_sig.get("reason", ""))
+    else:
+        n = len(closes)
+        pivots = None
+        ema50_val = None
+        atr14_val = None
+        adx14_val: Optional[float] = None
+        if n >= 2 and len(highs) == n and len(lows) == n:
+            ema50_val = compute_ema(closes, 50)[-1]
+            atr14_val = compute_atr(highs, lows, closes, period=14)[-1]
+            adx14_val = _compute_last_adx14(highs, lows, closes)
+            pivots = detect_alternating_zigzag(closes, highs, lows, period=zigzag_period)
+
+        if allow_long:
+            long_sig = evaluate_long_signal_v3(
+                closes,
+                highs,
+                lows,
+                zigzag_period=zigzag_period,
+                max_setup_age_bars=max_setup_age_bars,
+                min_adx=min_adx,
+                min_atr_pct=min_atr_pct,
+                max_atr_pct=max_atr_pct,
+                trailing_entry_offset_pct=trailing_entry_offset_pct,
+                ema50_value=ema50_val,
+                atr14_value=atr14_val,
+                adx14_value=adx14_val,
+                pivots=pivots,
+            )
+            if long_sig.get("signal") == "long":
+                candidates.append(long_sig)
+            else:
+                reasons["long"] = str(long_sig.get("reason", ""))
+        if allow_short:
+            short_sig = evaluate_short_signal_v3(
+                closes,
+                highs,
+                lows,
+                zigzag_period=zigzag_period,
+                max_setup_age_bars=max_setup_age_bars,
+                min_adx=min_adx,
+                min_atr_pct=min_atr_pct,
+                max_atr_pct=max_atr_pct,
+                trailing_entry_offset_pct=trailing_entry_offset_pct,
+                ema50_value=ema50_val,
+                atr14_value=atr14_val,
+                adx14_value=adx14_val,
                 pivots=pivots,
             )
             if short_sig.get("signal") == "short":

@@ -3,6 +3,7 @@
 import * as React from "react";
 import {
   Activity,
+  ArrowLeftRight,
   CandlestickChart,
   FlaskConical,
   PanelLeft,
@@ -49,6 +50,13 @@ export const NAV_ITEMS: NavItem[] = [
     shortLabel: "Telemetry",
     testId: "nav-telemetry",
     icon: Radio,
+  },
+  {
+    id: "execution",
+    label: "Execution & Exchanges",
+    shortLabel: "Execution",
+    testId: "nav-execution",
+    icon: ArrowLeftRight,
   },
 ];
 

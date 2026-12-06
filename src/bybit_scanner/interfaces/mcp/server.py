@@ -1,7 +1,8 @@
-"""Model Context Protocol (MCP) server exposing 13 scanner, AI, backtest, WS, and telemetry tools."""
+"""Model Context Protocol (MCP) server exposing 17 scanner, AI, backtest, WS, execution, and telemetry tools."""
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from mcp.server.mcpserver import MCPServer
@@ -9,6 +10,7 @@ from mcp.server.mcpserver import MCPServer
 from bybit_scanner.core import config as core_config
 from bybit_scanner.core import database as db
 from bybit_scanner.core import telemetry
+from bybit_scanner.core.events import get_event_bus
 from bybit_scanner.core.validators import (
     interval_to_minutes,
     resolve_bybit_interval,
@@ -18,8 +20,17 @@ from bybit_scanner.core.validators import (
 from bybit_scanner.domain.schemas import (
     BacktestRequest,
     EvaluateSignalRequest,
+    FlattenPositionsRequest,
+    OrderExecutionRequest,
     SettingsUpdateRequest,
     StreamStartRequest,
+)
+from bybit_scanner.execution import (
+    get_execution_router,
+    list_featured_profiles,
+    list_supported_ccxt_exchanges,
+    normalize_compact_symbol,
+    resolve_exchange_profile,
 )
 from bybit_scanner.integrations import gemini_evaluator
 from bybit_scanner.market import bybit_client, scanner_service
@@ -319,6 +330,9 @@ def update_scanner_settings(
     ws_trigger_enabled: Optional[bool] = None,
     strategy_version: Optional[str] = None,
     trailing_stop_enabled: Optional[bool] = None,
+    auto_execute_signals: Optional[bool] = None,
+    default_exchange: Optional[str] = None,
+    default_market_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate and update persistent scanner settings atomically."""
     clean_parity = validate_parity(parity) if parity is not None else None
@@ -340,6 +354,9 @@ def update_scanner_settings(
         ws_trigger_enabled=ws_trigger_enabled,
         strategy_version=strategy_version,  # type: ignore[arg-type]
         trailing_stop_enabled=trailing_stop_enabled,
+        auto_execute_signals=auto_execute_signals,
+        default_exchange=default_exchange,
+        default_market_type=default_market_type,  # type: ignore[arg-type]
     )
     payload = req.model_dump(exclude_none=True)
     updated = core_config.update_scanner_settings(**payload) if payload else True
@@ -390,3 +407,146 @@ def get_top_volume_symbols(limit: int = 20, parity: Optional[str] = None) -> Dic
     clean_parity = validate_parity(parity) if parity else None
     symbols = bybit_client.fetch_top_volume_symbols(limit=limit, parity=clean_parity)
     return {"count": len(symbols), "symbols": symbols}
+
+
+@mcp.tool()
+def list_supported_exchanges() -> Dict[str, Any]:
+    """List the 8 featured CCXT exchange profiles and all supported CCXT exchange IDs."""
+    featured = [profile.model_dump() for profile in list_featured_profiles()]
+    supported = list_supported_ccxt_exchanges()
+    return {
+        "featured_count": len(featured),
+        "supported_ccxt_count": len(supported),
+        "featured_exchanges": featured,
+        "supported_exchanges": supported,
+    }
+
+
+@mcp.tool()
+async def execute_signal_order(
+    symbol: str,
+    direction: str,
+    exchange: str = "bybit",
+    market_type: str = "swap",
+    order_type: str = "market",
+    quantity: Optional[float] = None,
+    notional_usd: Optional[float] = None,
+    entry_price: Optional[float] = None,
+    stop_loss: Optional[float] = None,
+    take_profit: Optional[float] = None,
+    leverage: Optional[int] = None,
+    account_equity_usd: Optional[float] = None,
+    client_order_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    reduce_only: bool = False,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Validate risk guardrails and route a multi-exchange execution order in paper or live mode."""
+    req = OrderExecutionRequest(
+        symbol=symbol,
+        direction=direction.strip().upper(),  # type: ignore[arg-type]
+        exchange=exchange,
+        market_type=market_type.strip().lower(),  # type: ignore[arg-type]
+        order_type=order_type.strip().lower(),  # type: ignore[arg-type]
+        quantity=quantity,
+        notional_usd=notional_usd,
+        entry_price=entry_price,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+        leverage=leverage,
+        account_equity_usd=account_equity_usd,
+        client_order_id=client_order_id,
+        mode=mode.strip().lower() if mode else None,  # type: ignore[arg-type]
+        reduce_only=reduce_only,
+        reason=reason,
+    )
+    result = await get_execution_router().execute_order(req)
+    payload = result.model_dump()
+    telemetry.scanner_orders_routed_total.labels(
+        exchange=result.exchange,
+        mode=result.mode,
+        status=result.status,
+    ).inc()
+    with suppress(Exception):
+        get_event_bus().publish("order_updated", payload)
+    return payload
+
+
+@mcp.tool()
+def get_execution_ledger(
+    limit: int = 50,
+    exchange: Optional[str] = None,
+    symbol: Optional[str] = None,
+    mode: Optional[str] = None,
+    position_status: Optional[str] = "OPEN",
+) -> Dict[str, Any]:
+    """Return execution router posture, risk guardrails, persisted orders, and positions."""
+    clean_symbol = normalize_compact_symbol(symbol) if symbol else None
+    clean_exchange = resolve_exchange_profile(exchange).exchange if exchange else None
+    clean_mode: Optional[str] = None
+    if mode is not None:
+        clean_mode = mode.strip().lower()
+        if clean_mode not in ("paper", "live"):
+            raise ValueError("mode must be 'paper' or 'live'.")
+
+    clean_pos_status: Optional[str] = None
+    if position_status is not None:
+        norm_pos = position_status.strip().upper()
+        if norm_pos and norm_pos != "ALL":
+            if norm_pos not in ("OPEN", "CLOSED"):
+                raise ValueError("position_status must be 'OPEN', 'CLOSED', or 'ALL'.")
+            clean_pos_status = norm_pos
+
+    bounded_limit = max(1, min(int(limit), 1000))
+    router_status = get_execution_router().get_status().model_dump()
+    orders = db.list_execution_orders(
+        limit=bounded_limit,
+        exchange=clean_exchange,
+        symbol=clean_symbol,
+        mode=clean_mode,
+    )
+    positions = db.list_execution_positions(
+        status=clean_pos_status,
+        exchange=clean_exchange,
+        mode=clean_mode,
+        symbol=clean_symbol,
+        limit=bounded_limit,
+    )
+    return {
+        "status": router_status,
+        "orders_count": len(orders),
+        "orders": orders,
+        "positions_count": len(positions),
+        "positions": positions,
+    }
+
+
+@mcp.tool()
+async def flatten_execution_positions(
+    exchange: Optional[str] = None,
+    market_type: Optional[str] = None,
+    symbol: Optional[str] = None,
+    mode: Optional[str] = None,
+    exit_price: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Close all matching open execution positions in paper or live mode."""
+    req = FlattenPositionsRequest(
+        exchange=exchange,
+        market_type=market_type.strip().lower() if market_type else None,  # type: ignore[arg-type]
+        symbol=symbol,
+        mode=mode.strip().lower() if mode else None,  # type: ignore[arg-type]
+        exit_price=exit_price,
+    )
+    closed = await get_execution_router().flatten_positions(req)
+    for pos in closed:
+        telemetry.scanner_orders_routed_total.labels(
+            exchange=str(pos.get("exchange") or "unknown"),
+            mode=str(pos.get("mode") or "paper"),
+            status="filled",
+        ).inc()
+
+    payload = {"closed_count": len(closed), "closed_positions": closed}
+    if closed:
+        with suppress(Exception):
+            get_event_bus().publish("order_updated", {"action": "flatten", **payload})
+    return payload

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import product
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .backtester import (
@@ -55,6 +56,15 @@ def run_parameter_sensitivity_matrix(
     allow_short: bool = True,
     trailing_stop: bool = True,
     max_bars_in_trade: Optional[int] = None,
+    macro_regime_enabled: Optional[bool] = None,
+    macro_candles: Optional[Any] = None,
+    macro_interval_ms: int = 14_400_000,
+    adx_min: float = 18.0,
+    breakeven_r: Optional[float] = None,
+    chandelier_atr_mult: Optional[float] = None,
+    delayed_entry: Optional[bool] = None,
+    trailing_entry_offset_pct: float = 0.003,
+    entry_delay_bars: int = 3,
 ) -> Dict[str, Any]:
     """
     Evaluate a 2D grid over `zigzag_periods` x `fee_bps_grid` to locate stable parameter plateaus.
@@ -80,6 +90,16 @@ def run_parameter_sensitivity_matrix(
         ratio = max(1, int(htf_interval_ms) // max(1, int(ltf_interval_ms)))
         effective_htf = resample_ohlcv_candles(records, group_size=ratio)
 
+    eff_macro_enabled = (
+        bool(macro_regime_enabled)
+        if macro_regime_enabled is not None
+        else (strategy_version.lower().strip() == "v3")
+    )
+    effective_macro = macro_candles
+    if eff_macro_enabled and effective_macro is None and records:
+        macro_ratio = max(1, int(macro_interval_ms) // max(1, int(ltf_interval_ms)))
+        effective_macro = resample_ohlcv_candles(records, group_size=macro_ratio)
+
     cells: List[Dict[str, Any]] = []
     by_period: Dict[int, List[Dict[str, Any]]] = {zp: [] for zp in periods}
 
@@ -102,6 +122,15 @@ def run_parameter_sensitivity_matrix(
                 htf_interval_ms=htf_interval_ms,
                 htf_zigzag_period=htf_zigzag_period,
                 trailing_stop=trailing_stop,
+                breakeven_r=breakeven_r,
+                chandelier_atr_mult=chandelier_atr_mult,
+                delayed_entry=delayed_entry,
+                trailing_entry_offset_pct=trailing_entry_offset_pct,
+                entry_delay_bars=entry_delay_bars,
+                macro_regime_enabled=macro_regime_enabled,
+                macro_candles=effective_macro,
+                macro_interval_ms=macro_interval_ms,
+                adx_min=adx_min,
             )
             cell = {
                 "zigzag_period": zp,
@@ -212,6 +241,15 @@ def run_walk_forward_validation(
     allow_short: bool = True,
     trailing_stop: bool = True,
     max_bars_in_trade: Optional[int] = None,
+    macro_regime_enabled: Optional[bool] = None,
+    macro_candles: Optional[Any] = None,
+    macro_interval_ms: int = 14_400_000,
+    adx_min: float = 18.0,
+    breakeven_r: Optional[float] = None,
+    chandelier_atr_mult: Optional[float] = None,
+    delayed_entry: Optional[bool] = None,
+    trailing_entry_offset_pct: float = 0.003,
+    entry_delay_bars: int = 3,
 ) -> Dict[str, Any]:
     """
     Run chronological rolling walk-forward optimization (IS parameter selection -> OOS test).
@@ -235,6 +273,13 @@ def run_walk_forward_validation(
 
     ext_htf_records = _to_candle_records(htf_candles) if htf_candles is not None else None
     ratio = max(1, int(htf_interval_ms) // max(1, int(ltf_interval_ms)))
+    eff_macro_enabled = (
+        bool(macro_regime_enabled)
+        if macro_regime_enabled is not None
+        else (strategy_version.lower().strip() == "v3")
+    )
+    ext_macro_records = _to_candle_records(macro_candles) if macro_candles is not None else None
+    macro_ratio = max(1, int(macro_interval_ms) // max(1, int(ltf_interval_ms)))
 
     denom = in_sample_ratio + n_splits * (1.0 - in_sample_ratio)
     unit = n_bars / denom
@@ -267,11 +312,12 @@ def run_walk_forward_validation(
         is_candles = records[is_start:is_end]
         oos_candles = records[oos_start:oos_end]
 
+        is_end_ts = int(is_candles[-1]["timestamp"])
+        oos_end_ts = int(oos_candles[-1]["timestamp"])
+
         is_htf: Any = None
         oos_htf: Any = None
         if mtf_enabled:
-            is_end_ts = int(is_candles[-1]["timestamp"])
-            oos_end_ts = int(oos_candles[-1]["timestamp"])
             if ext_htf_records is not None:
                 is_htf = [
                     bar
@@ -286,6 +332,24 @@ def run_walk_forward_validation(
             else:
                 is_htf = resample_ohlcv_candles(records[:is_end], group_size=ratio)
                 oos_htf = resample_ohlcv_candles(records[:oos_end], group_size=ratio)
+
+        is_macro: Any = None
+        oos_macro: Any = None
+        if eff_macro_enabled:
+            if ext_macro_records is not None:
+                is_macro = [
+                    bar
+                    for bar in ext_macro_records
+                    if int(bar["timestamp"]) + macro_interval_ms <= is_end_ts + ltf_interval_ms
+                ]
+                oos_macro = [
+                    bar
+                    for bar in ext_macro_records
+                    if int(bar["timestamp"]) + macro_interval_ms <= oos_end_ts + ltf_interval_ms
+                ]
+            else:
+                is_macro = resample_ohlcv_candles(records[:is_end], group_size=macro_ratio)
+                oos_macro = resample_ohlcv_candles(records[:oos_end], group_size=macro_ratio)
 
         best_is_bt: Optional[Dict[str, Any]] = None
         best_zp = periods[0]
@@ -307,6 +371,15 @@ def run_walk_forward_validation(
                 htf_interval_ms=htf_interval_ms,
                 htf_zigzag_period=htf_zigzag_period,
                 trailing_stop=trailing_stop,
+                breakeven_r=breakeven_r,
+                chandelier_atr_mult=chandelier_atr_mult,
+                delayed_entry=delayed_entry,
+                trailing_entry_offset_pct=trailing_entry_offset_pct,
+                entry_delay_bars=entry_delay_bars,
+                macro_regime_enabled=macro_regime_enabled,
+                macro_candles=is_macro,
+                macro_interval_ms=macro_interval_ms,
+                adx_min=adx_min,
             )
             if best_is_bt is None or _score_backtest(cand_bt) > _score_backtest(best_is_bt):
                 best_is_bt = cand_bt
@@ -331,6 +404,15 @@ def run_walk_forward_validation(
             htf_interval_ms=htf_interval_ms,
             htf_zigzag_period=htf_zigzag_period,
             trailing_stop=trailing_stop,
+            breakeven_r=breakeven_r,
+            chandelier_atr_mult=chandelier_atr_mult,
+            delayed_entry=delayed_entry,
+            trailing_entry_offset_pct=trailing_entry_offset_pct,
+            entry_delay_bars=entry_delay_bars,
+            macro_regime_enabled=macro_regime_enabled,
+            macro_candles=oos_macro,
+            macro_interval_ms=macro_interval_ms,
+            adx_min=adx_min,
         )
 
         current_equity = float(oos_bt["final_equity"])
@@ -433,6 +515,15 @@ def run_walk_forward_suite(
     allow_short: bool = True,
     trailing_stop: bool = True,
     max_bars_in_trade: Optional[int] = None,
+    macro_regime_enabled: Optional[bool] = None,
+    macro_candles: Optional[Any] = None,
+    macro_interval_ms: int = 14_400_000,
+    adx_min: float = 18.0,
+    breakeven_r: Optional[float] = None,
+    chandelier_atr_mult: Optional[float] = None,
+    delayed_entry: Optional[bool] = None,
+    trailing_entry_offset_pct: float = 0.003,
+    entry_delay_bars: int = 3,
 ) -> Dict[str, Any]:
     """Run both the 2D parameter sensitivity matrix and rolling walk-forward validation."""
     matrix = run_parameter_sensitivity_matrix(
@@ -452,6 +543,15 @@ def run_walk_forward_suite(
         allow_short=allow_short,
         trailing_stop=trailing_stop,
         max_bars_in_trade=max_bars_in_trade,
+        macro_regime_enabled=macro_regime_enabled,
+        macro_candles=macro_candles,
+        macro_interval_ms=macro_interval_ms,
+        adx_min=adx_min,
+        breakeven_r=breakeven_r,
+        chandelier_atr_mult=chandelier_atr_mult,
+        delayed_entry=delayed_entry,
+        trailing_entry_offset_pct=trailing_entry_offset_pct,
+        entry_delay_bars=entry_delay_bars,
     )
     walk_forward = run_walk_forward_validation(
         candles=candles,
@@ -472,6 +572,15 @@ def run_walk_forward_suite(
         allow_short=allow_short,
         trailing_stop=trailing_stop,
         max_bars_in_trade=max_bars_in_trade,
+        macro_regime_enabled=macro_regime_enabled,
+        macro_candles=macro_candles,
+        macro_interval_ms=macro_interval_ms,
+        adx_min=adx_min,
+        breakeven_r=breakeven_r,
+        chandelier_atr_mult=chandelier_atr_mult,
+        delayed_entry=delayed_entry,
+        trailing_entry_offset_pct=trailing_entry_offset_pct,
+        entry_delay_bars=entry_delay_bars,
     )
     return {
         "strategy_version": strategy_version,
@@ -481,4 +590,116 @@ def run_walk_forward_suite(
         "recommended_zigzag_period": matrix["recommended_zigzag_period"],
         "oos_summary": walk_forward["oos_summary"],
         "stability_ratio": walk_forward["stability_ratio"],
+    }
+
+
+def run_v3_finetune_grid(
+    candles: Any,
+    zigzag_period: int = 10,
+    chandelier_atr_mults: Sequence[float] = (2.5, 3.0, 3.2, 3.8),
+    breakeven_rs: Sequence[float] = (1.2, 1.5, 1.8),
+    trailing_entry_offsets: Sequence[float] = (0.002, 0.003, 0.005),
+    adx_mins: Sequence[float] = (15.0, 18.0, 22.0),
+    mtf_enabled: bool = True,
+    htf_candles: Any = None,
+    macro_candles: Optional[Any] = None,
+    ltf_interval_ms: int = 900_000,
+    htf_interval_ms: int = 3_600_000,
+    macro_interval_ms: int = 14_400_000,
+    htf_zigzag_period: int = 8,
+    initial_capital: float = 10_000.0,
+    position_size_pct: float = 1.0,
+    fee_bps: float = 5.5,
+    slippage_bps: float = 2.0,
+    allow_long: bool = True,
+    allow_short: bool = True,
+    trailing_stop: bool = True,
+    delayed_entry: bool = True,
+    entry_delay_bars: int = 3,
+    macro_regime_enabled: bool = True,
+    max_bars_in_trade: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Sweep v3 fine-tune hyperparameters:
+    `chandelier_atr_mult`, `breakeven_r`, `trailing_entry_offset_pct`, and `adx_min`.
+    """
+    mults = sorted({float(m) for m in chandelier_atr_mults})
+    bes = sorted({float(b) for b in breakeven_rs})
+    offsets = sorted({float(o) for o in trailing_entry_offsets})
+    adxs = sorted({float(a) for a in adx_mins})
+    if not mults or not bes or not offsets or not adxs:
+        raise ValueError("All v3 fine-tune parameter grids must be non-empty")
+
+    records = _to_candle_records(candles)
+    effective_htf = htf_candles
+    if mtf_enabled and effective_htf is None and records:
+        ratio = max(1, int(htf_interval_ms) // max(1, int(ltf_interval_ms)))
+        effective_htf = resample_ohlcv_candles(records, group_size=ratio)
+
+    effective_macro = macro_candles
+    if macro_regime_enabled and effective_macro is None and records:
+        macro_ratio = max(1, int(macro_interval_ms) // max(1, int(ltf_interval_ms)))
+        effective_macro = resample_ohlcv_candles(records, group_size=macro_ratio)
+
+    cells: List[Dict[str, Any]] = []
+    for mult, be_r, offset, adx_min in product(mults, bes, offsets, adxs):
+        bt = run_zigzag_fib_backtest(
+            candles=records,
+            zigzag_period=zigzag_period,
+            initial_capital=initial_capital,
+            position_size_pct=position_size_pct,
+            fee_bps=fee_bps,
+            slippage_bps=slippage_bps,
+            allow_long=allow_long,
+            allow_short=allow_short,
+            max_bars_in_trade=max_bars_in_trade,
+            strategy_version="v3",
+            mtf_enabled=mtf_enabled,
+            htf_candles=effective_htf,
+            ltf_interval_ms=ltf_interval_ms,
+            htf_interval_ms=htf_interval_ms,
+            htf_zigzag_period=htf_zigzag_period,
+            trailing_stop=trailing_stop,
+            breakeven_r=be_r,
+            chandelier_atr_mult=mult,
+            delayed_entry=delayed_entry,
+            trailing_entry_offset_pct=offset,
+            entry_delay_bars=entry_delay_bars,
+            macro_regime_enabled=macro_regime_enabled,
+            macro_candles=effective_macro,
+            macro_interval_ms=macro_interval_ms,
+            adx_min=adx_min,
+        )
+        cells.append(
+            {
+                "chandelier_atr_mult": mult,
+                "breakeven_r": be_r,
+                "trailing_entry_offset_pct": offset,
+                "adx_min": adx_min,
+                "total_return_pct": bt["total_return_pct"],
+                "sharpe_ratio": bt["sharpe_ratio"],
+                "profit_factor": bt["profit_factor"],
+                "max_drawdown_pct": bt["max_drawdown_pct"],
+                "win_rate_pct": bt["win_rate_pct"],
+                "total_trades": bt["total_trades"],
+                "final_equity": bt["final_equity"],
+                "total_fees": bt["total_fees"],
+            }
+        )
+
+    sorted_cells = sorted(cells, key=_score_backtest, reverse=True)
+    best_cell = sorted_cells[0]
+    return {
+        "strategy_version": "v3",
+        "zigzag_period": int(zigzag_period),
+        "total_combinations": len(cells),
+        "cells": cells,
+        "best_cell": best_cell,
+        "recommended_params": {
+            "chandelier_atr_mult": best_cell["chandelier_atr_mult"],
+            "breakeven_r": best_cell["breakeven_r"],
+            "trailing_entry_offset_pct": best_cell["trailing_entry_offset_pct"],
+            "adx_min": best_cell["adx_min"],
+        },
+        "top_cells": sorted_cells[:10],
     }

@@ -86,7 +86,7 @@ export function BacktestView() {
 
   const [symbol, setSymbol] = React.useState<SymbolTicker>("BTCUSDT");
   const [strategyVersion, setStrategyVersion] =
-    React.useState<StrategyVersion>("v2");
+    React.useState<StrategyVersion>("v3");
   const [zigzagPeriod, setZigzagPeriod] = React.useState<number>(10);
   const [feeBps, setFeeBps] = React.useState<number>(5.5);
   const [mtfEnabled, setMtfEnabled] = React.useState<boolean>(true);
@@ -224,7 +224,7 @@ export function BacktestView() {
           </div>
         </CardHeader>
         <CardContent className="pt-4">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6 items-end">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-7 items-end">
             <div className="space-y-1">
               <label
                 htmlFor={symbolSelectId}
@@ -247,16 +247,25 @@ export function BacktestView() {
               </select>
             </div>
 
-            <div className="space-y-1">
-              <span className="block text-[11px] text-muted-foreground">
-                Strategy Version
-              </span>
+            <div className="space-y-1 lg:col-span-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="block text-[11px] text-muted-foreground">
+                  Strategy Version
+                </span>
+                <span className="truncate font-mono text-[10px] text-muted-foreground">
+                  {strategyVersion === "v3"
+                    ? "v3 Smart Delayed + 4h ADX + Chandelier"
+                    : strategyVersion === "v2"
+                    ? "v2 MTF + EMA20/50"
+                    : "v1 Base ZigZag"}
+                </span>
+              </div>
               <div
                 role="group"
                 aria-label="Strategy version"
                 className="inline-flex h-8 w-full items-center rounded-md border border-border bg-background p-0.5"
               >
-                {(["v2", "v1"] as const).map((ver) => (
+                {(["v3", "v2", "v1"] as const).map((ver) => (
                   <Button
                     key={ver}
                     size="xs"
@@ -268,7 +277,11 @@ export function BacktestView() {
                       strategyVersion === ver && "font-semibold text-foreground"
                     )}
                   >
-                    {ver === "v2" ? "v2 (MTF+EMA)" : "v1 (Base)"}
+                    {ver === "v3"
+                      ? "v3 (Smart+ADX)"
+                      : ver === "v2"
+                      ? "v2 (MTF+EMA)"
+                      : "v1 (Base)"}
                   </Button>
                 ))}
               </div>

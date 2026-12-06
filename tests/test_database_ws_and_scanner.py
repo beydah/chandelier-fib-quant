@@ -315,3 +315,43 @@ async def test_websocket_stream_manager_loopback_and_confirmed_kline() -> None:
             await manager.stop()
 
         assert manager.get_status()["connected"] is False
+
+
+async def test_websocket_warmup_kline_buffers_and_unconfirmed_drop() -> None:
+    sample_klines = {
+        "timestamps": [1_700_000_000_000 + i * 900_000 for i in range(120)],
+        "opens": [100.0 + i * 0.1 for i in range(120)],
+        "highs": [101.0 + i * 0.1 for i in range(120)],
+        "lows": [99.0 + i * 0.1 for i in range(120)],
+        "closes": [100.5 + i * 0.1 for i in range(120)],
+        "volumes": [500.0] * 120,
+    }
+    fetch_calls: List[tuple[str, str, int]] = []
+
+    def fake_fetcher(symbol: str, interval: str, limit: int = 250) -> Dict[str, List[Any]]:
+        fetch_calls.append((symbol, interval, limit))
+        return sample_klines
+
+    manager = BybitPublicStreamManager(
+        topics=["kline.15.BTCUSDT", "kline.60.BTCUSDT", "tickers.BTCUSDT"],
+        warmup_enabled=True,
+        warmup_bars=250,
+        kline_fetcher=fake_fetcher,
+    )
+
+    warmed = await manager.warmup_kline_buffers()
+    assert warmed == {"kline.15.BTCUSDT": 119, "kline.60.BTCUSDT": 119}
+    assert len(fetch_calls) == 2
+
+    cached_15m = manager.get_cached_klines("BTCUSDT", "15", min_bars=60)
+    assert cached_15m is not None
+    assert len(cached_15m["closes"]) == 119  # Dropped trailing unconfirmed REST bar
+
+    status = manager.get_status()
+    assert status["warmed_topics_count"] == 2
+    assert status["warmed_bars_total"] == 238
+
+    # Second warmup call for already-cached topics must skip redundant REST calls
+    second = await manager.warmup_kline_buffers()
+    assert second == {}
+    assert len(fetch_calls) == 2

@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bybit-scanner-bot"
-version = "0.3.0"
+version = "0.4.0"
 description = "Bybit Futures ZigZag Fibonacci Scanner Bot with FastAPI, Backtester, MCP, and Telegram integration."
 readme = "docs/README.md"
 requires-python = ">=3.11"
 dependencies = [
     "pybit>=5.8.0",
+    "ccxt>=4.4.0",
     "requests>=2.33.0",
     "websockets>=14.0",
     "python-dotenv>=1.2.2",

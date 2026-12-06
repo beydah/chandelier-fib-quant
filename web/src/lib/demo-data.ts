@@ -5,6 +5,13 @@ import type {
   BacktestTradeRecord,
   ControlPlaneSnapshot,
   EvaluateSignalRequestPayload,
+  ExecutionExchangeProfile,
+  ExecutionMarketType,
+  ExecutionOrder,
+  ExecutionOrderRequestPayload,
+  ExecutionPosition,
+  ExecutionStatus,
+  FlattenPositionsRequestPayload,
   GeminiConfluenceAssessment,
   InspectorSnapshot,
   ScannerSignal,
@@ -462,25 +469,25 @@ export const INSPECTOR_SNAPSHOTS: Record<SymbolTicker, InspectorSnapshot> = {
 
 export const BACKTEST_SNAPSHOT: BacktestSummary = {
   symbol: "BTCUSDT",
-  strategyVersion: "v2",
+  strategyVersion: "v3",
   mtfEnabled: true,
   trailingStop: true,
   dataSource: "snapshot",
-  windowLabel: "90D Linear Perpetual Replay · 15m / 1h",
+  windowLabel: "90D Linear Perpetual Replay · 15m / 1h · V3 Smart Delayed + 4h ADX + Chandelier",
   confirmationLagBars: 10,
   feeBps: 5.5,
   slippageBps: 3.0,
-  totalTrades: 68,
-  winningTrades: 41,
-  losingTrades: 27,
-  longWinRate: 63.2,
-  shortWinRate: 56.7,
-  overallWinRate: 60.3,
-  profitFactor: 1.86,
-  sharpeRatio: 1.54,
-  maxDrawdownPct: -6.4,
-  netReturnPct: 38.4,
-  totalFees: 142.8,
+  totalTrades: 58,
+  winningTrades: 37,
+  losingTrades: 21,
+  longWinRate: 66.7,
+  shortWinRate: 59.4,
+  overallWinRate: 63.8,
+  profitFactor: 2.08,
+  sharpeRatio: 1.78,
+  maxDrawdownPct: -4.9,
+  netReturnPct: 44.2,
+  totalFees: 121.4,
   equityCurve: [
     { tradeIndex: 0, date: "Sep 08", nonRepaintingEquity: 10000, naiveEquity: 10000, drawdownPct: 0.0 },
     { tradeIndex: 6, date: "Sep 16", nonRepaintingEquity: 10420, naiveEquity: 10880, drawdownPct: -1.1 },
@@ -713,7 +720,11 @@ export function buildDeterministicBacktest(
 ): BacktestSummary {
   const symbol = (payload.symbol || "BTCUSDT").toUpperCase();
   const strategyVersion: StrategyVersion =
-    payload.strategy_version === "v1" ? "v1" : "v2";
+    payload.strategy_version === "v1"
+      ? "v1"
+      : payload.strategy_version === "v2"
+      ? "v2"
+      : "v3";
   const zigzagPeriod = Math.max(
     5,
     Math.min(21, Math.round(Number(payload.zigzag_period ?? 10)))
@@ -731,7 +742,8 @@ export function buildDeterministicBacktest(
 
   // Parameter plateau centered around zigzag_period 10-13
   const plateauPenalty = Math.abs(zigzagPeriod - 11) * 0.038;
-  const versionBoost = strategyVersion === "v2" ? 0.28 : 0.0;
+  const versionBoost =
+    strategyVersion === "v3" ? 0.42 : strategyVersion === "v2" ? 0.28 : 0.0;
   const mtfBoost = mtfEnabled ? 0.22 : -0.06;
   const trailBoost = trailingStop ? 0.14 : -0.04;
   const feeDrag = (feeBps - 5.5) * 0.032;
@@ -743,7 +755,7 @@ export function buildDeterministicBacktest(
   const totalTrades = Math.max(
     18,
     Math.round(
-      (strategyVersion === "v2" ? 72 : 94) -
+      (strategyVersion === "v3" ? 62 : strategyVersion === "v2" ? 72 : 94) -
         (mtfEnabled ? 12 : 0) -
         (zigzagPeriod - 5) * 1.4
     )
@@ -752,9 +764,9 @@ export function buildDeterministicBacktest(
     Math.max(
       38,
       Math.min(
-        74,
+        76,
         46 +
-          (strategyVersion === "v2" ? 8.5 : 0) +
+          (strategyVersion === "v3" ? 11.4 : strategyVersion === "v2" ? 8.5 : 0) +
           (mtfEnabled ? 5.2 : 0) +
           (trailingStop ? 2.4 : 0) -
           Math.abs(zigzagPeriod - 11) * 0.65 -
@@ -774,9 +786,9 @@ export function buildDeterministicBacktest(
   );
   const maxDrawdownPct = roundTo(
     -Math.max(
-      2.8,
+      2.4,
       11.4 -
-        (strategyVersion === "v2" ? 2.8 : 0) -
+        (strategyVersion === "v3" ? 3.9 : strategyVersion === "v2" ? 2.8 : 0) -
         (mtfEnabled ? 1.8 : 0) -
         (trailingStop ? 1.1 : 0) +
         feeBps * 0.18
@@ -897,7 +909,11 @@ export function buildDeterministicWalkForward(
 ): WalkForwardSuiteResult {
   const symbol = (payload.symbol || "BTCUSDT").toUpperCase();
   const strategyVersion: StrategyVersion =
-    payload.strategy_version === "v1" ? "v1" : "v2";
+    payload.strategy_version === "v1"
+      ? "v1"
+      : payload.strategy_version === "v2"
+      ? "v2"
+      : "v3";
   const mtfEnabled = payload.mtf_enabled ?? true;
   const trailingStop = payload.trailing_stop_enabled ?? true;
 
@@ -913,7 +929,7 @@ export function buildDeterministicWalkForward(
     for (const fee of feeBpsGrid) {
       const distFromPlateau = Math.abs(zp - 11.2);
       const basePf =
-        (strategyVersion === "v2" ? 1.56 : 1.18) +
+        (strategyVersion === "v3" ? 1.72 : strategyVersion === "v2" ? 1.56 : 1.18) +
         (mtfEnabled ? 0.24 : -0.08) +
         (trailingStop ? 0.14 : -0.05) -
         distFromPlateau * 0.048 -
@@ -991,11 +1007,16 @@ export function buildDeterministicWalkForward(
     const oosStart = isEnd;
     const oosEnd = oosStart + 95;
     const isRet = roundTo(
-      (strategyVersion === "v2" ? 11.4 : 6.2) + (mtfEnabled ? 2.8 : -0.6) - idx * 0.7,
+      (strategyVersion === "v3" ? 13.6 : strategyVersion === "v2" ? 11.4 : 6.2) +
+        (mtfEnabled ? 2.8 : -0.6) -
+        idx * 0.7,
       2
     );
     const oosRet = roundTo(
-      (strategyVersion === "v2" ? 8.9 : 3.4) + (mtfEnabled ? 2.4 : -1.1) + (trailingStop ? 1.2 : -0.8) - (idx === 2 ? 2.6 : idx * 0.5),
+      (strategyVersion === "v3" ? 10.8 : strategyVersion === "v2" ? 8.9 : 3.4) +
+        (mtfEnabled ? 2.4 : -1.1) +
+        (trailingStop ? 1.2 : -0.8) -
+        (idx === 2 ? 2.6 : idx * 0.5),
       2
     );
     const isPf = roundTo(Math.max(0.95, 1.45 + isRet * 0.045), 2);
@@ -1099,7 +1120,7 @@ export function buildDeterministicWalkForward(
 export const INITIAL_WALK_FORWARD_SNAPSHOT: WalkForwardSuiteResult =
   buildDeterministicWalkForward({
     symbol: "BTCUSDT",
-    strategy_version: "v2",
+    strategy_version: "v3",
     zigzag_period: 10,
     fee_bps: 5.5,
     mtf_enabled: true,
@@ -1156,6 +1177,7 @@ export const INITIAL_CONTROL_PLANE_SNAPSHOT: ControlPlaneSnapshot = {
     rateLimitHeadroomPct: 94,
     confirmedBarsReceived: 1248,
     wsTriggeredScans: 312,
+    warmedBarsTotal: 1500,
   },
   telemetry: {
     metricsEndpoint: "/metrics",
@@ -1233,3 +1255,657 @@ export const INITIAL_CONTROL_PLANE_SNAPSHOT: ControlPlaneSnapshot = {
     ],
   },
 };
+
+export const TOTAL_CCXT_EXCHANGES = 105;
+
+export const FEATURED_EXECUTION_EXCHANGES: ExecutionExchangeProfile[] = [
+  {
+    exchange: "bybit",
+    displayName: "Bybit",
+    featured: true,
+    swapCcxtId: "bybit",
+    spotCcxtId: "bybit",
+    supportsSwap: true,
+    supportsSpot: true,
+    requiresPassword: false,
+    credentialsConfigured: false,
+    sandboxConfigured: true,
+    defaultQuote: "USDT",
+  },
+  {
+    exchange: "binance",
+    displayName: "Binance",
+    featured: true,
+    swapCcxtId: "binanceusdm",
+    spotCcxtId: "binance",
+    supportsSwap: true,
+    supportsSpot: true,
+    requiresPassword: false,
+    credentialsConfigured: false,
+    sandboxConfigured: false,
+    defaultQuote: "USDT",
+  },
+  {
+    exchange: "okx",
+    displayName: "OKX",
+    featured: true,
+    swapCcxtId: "okx",
+    spotCcxtId: "okx",
+    supportsSwap: true,
+    supportsSpot: true,
+    requiresPassword: true,
+    credentialsConfigured: false,
+    sandboxConfigured: false,
+    defaultQuote: "USDT",
+  },
+  {
+    exchange: "bitget",
+    displayName: "Bitget",
+    featured: true,
+    swapCcxtId: "bitget",
+    spotCcxtId: "bitget",
+    supportsSwap: true,
+    supportsSpot: true,
+    requiresPassword: true,
+    credentialsConfigured: false,
+    sandboxConfigured: false,
+    defaultQuote: "USDT",
+  },
+  {
+    exchange: "gate",
+    displayName: "Gate.io",
+    featured: true,
+    swapCcxtId: "gate",
+    spotCcxtId: "gate",
+    supportsSwap: true,
+    supportsSpot: true,
+    requiresPassword: false,
+    credentialsConfigured: false,
+    sandboxConfigured: false,
+    defaultQuote: "USDT",
+  },
+  {
+    exchange: "kucoin",
+    displayName: "KuCoin",
+    featured: true,
+    swapCcxtId: "kucoinfutures",
+    spotCcxtId: "kucoin",
+    supportsSwap: true,
+    supportsSpot: true,
+    requiresPassword: true,
+    credentialsConfigured: false,
+    sandboxConfigured: false,
+    defaultQuote: "USDT",
+  },
+  {
+    exchange: "mexc",
+    displayName: "MEXC",
+    featured: true,
+    swapCcxtId: "mexc",
+    spotCcxtId: "mexc",
+    supportsSwap: true,
+    supportsSpot: true,
+    requiresPassword: false,
+    credentialsConfigured: false,
+    sandboxConfigured: false,
+    defaultQuote: "USDT",
+  },
+  {
+    exchange: "hyperliquid",
+    displayName: "Hyperliquid",
+    featured: true,
+    swapCcxtId: "hyperliquid",
+    spotCcxtId: "hyperliquid",
+    supportsSwap: true,
+    supportsSpot: true,
+    requiresPassword: false,
+    credentialsConfigured: false,
+    sandboxConfigured: false,
+    defaultQuote: "USDC",
+  },
+];
+
+const INITIAL_OPEN_POSITIONS: ExecutionPosition[] = [
+  {
+    positionKey: "paper:bybit:swap:BTCUSDT:LONG",
+    exchange: "bybit",
+    ccxtExchangeId: "bybit",
+    marketType: "swap",
+    mode: "paper",
+    symbol: "BTCUSDT",
+    ccxtSymbol: "BTC/USDT:USDT",
+    direction: "LONG",
+    status: "OPEN",
+    quantity: 0.015,
+    entryPrice: 96150.0,
+    notionalUsd: 1442.25,
+    unrealizedPnlUsd: 4.06,
+    stopLoss: 94810.0,
+    takeProfit: 99380.0,
+    leverage: 5,
+    clientOrderId: "bsb-paper-btc-01",
+    openedAt: "2026-12-06T14:18:10Z",
+  },
+  {
+    positionKey: "paper:hyperliquid:swap:SOLUSDT:LONG",
+    exchange: "hyperliquid",
+    ccxtExchangeId: "hyperliquid",
+    marketType: "swap",
+    mode: "paper",
+    symbol: "SOLUSDT",
+    ccxtSymbol: "SOL/USDC:USDC",
+    direction: "LONG",
+    status: "OPEN",
+    quantity: 3.5,
+    entryPrice: 213.4,
+    notionalUsd: 746.9,
+    unrealizedPnlUsd: 5.08,
+    stopLoss: 205.6,
+    takeProfit: 233.4,
+    leverage: 3,
+    clientOrderId: "bsb-paper-sol-02",
+    openedAt: "2026-12-06T14:22:45Z",
+  },
+];
+
+const INITIAL_EXECUTION_ORDERS: ExecutionOrder[] = [
+  {
+    clientOrderId: "bsb-paper-btc-01",
+    exchangeOrderId: "paper-a941bc0811e2",
+    exchange: "bybit",
+    ccxtExchangeId: "bybit",
+    marketType: "swap",
+    mode: "paper",
+    symbol: "BTCUSDT",
+    ccxtSymbol: "BTC/USDT:USDT",
+    direction: "LONG",
+    side: "buy",
+    orderType: "market",
+    status: "FILLED",
+    quantity: 0.015,
+    entryPrice: 96150.0,
+    executedPrice: 96150.0,
+    notionalUsd: 1442.25,
+    stopLoss: 94810.0,
+    takeProfit: 99380.0,
+    leverage: 5,
+    slOrderId: "paper-sl-88210a",
+    tpOrderId: "paper-tp-88210b",
+    idempotentReplay: false,
+    message: "Filled in paper dry-run ledger with SL/TP bracket.",
+    createdAt: "2026-12-06T14:18:10Z",
+  },
+  {
+    clientOrderId: "bsb-paper-sol-02",
+    exchangeOrderId: "paper-71c9220e881a",
+    exchange: "hyperliquid",
+    ccxtExchangeId: "hyperliquid",
+    marketType: "swap",
+    mode: "paper",
+    symbol: "SOLUSDT",
+    ccxtSymbol: "SOL/USDC:USDC",
+    direction: "LONG",
+    side: "buy",
+    orderType: "market",
+    status: "FILLED",
+    quantity: 3.5,
+    entryPrice: 213.4,
+    executedPrice: 213.4,
+    notionalUsd: 746.9,
+    stopLoss: 205.6,
+    takeProfit: 233.4,
+    leverage: 3,
+    slOrderId: "paper-sl-92014c",
+    tpOrderId: "paper-tp-92014d",
+    idempotentReplay: false,
+    message: "Filled in paper dry-run ledger via Hyperliquid swap profile.",
+    createdAt: "2026-12-06T14:22:45Z",
+  },
+  {
+    clientOrderId: "bsb-paper-eth-03",
+    exchangeOrderId: "paper-39b0114df019",
+    exchange: "binance",
+    ccxtExchangeId: "binanceusdm",
+    marketType: "swap",
+    mode: "paper",
+    symbol: "ETHUSDT",
+    ccxtSymbol: "ETH/USDT:USDT",
+    direction: "SHORT",
+    side: "sell",
+    orderType: "limit",
+    status: "OPEN",
+    quantity: 0.2,
+    entryPrice: 3440.0,
+    executedPrice: null,
+    notionalUsd: 688.0,
+    stopLoss: 3495.0,
+    takeProfit: 3290.0,
+    leverage: 5,
+    slOrderId: "paper-sl-39b011",
+    tpOrderId: "paper-tp-39b012",
+    idempotentReplay: false,
+    message: "Resting limit bracket order open on binanceusdm paper book.",
+    createdAt: "2026-12-06T14:29:00Z",
+  },
+  {
+    clientOrderId: "bsb-paper-avax-04",
+    exchangeOrderId: "paper-55d8102ab774",
+    exchange: "okx",
+    ccxtExchangeId: "okx",
+    marketType: "spot",
+    mode: "paper",
+    symbol: "AVAXUSDT",
+    ccxtSymbol: "AVAX/USDT",
+    direction: "LONG",
+    side: "buy",
+    orderType: "limit",
+    status: "NEW",
+    quantity: 10.0,
+    entryPrice: 41.8,
+    executedPrice: null,
+    notionalUsd: 418.0,
+    stopLoss: 40.5,
+    takeProfit: 45.2,
+    leverage: 1,
+    slOrderId: null,
+    tpOrderId: null,
+    idempotentReplay: false,
+    message: "Queued new spot limit order pending book ack.",
+    createdAt: "2026-12-06T14:31:12Z",
+  },
+  {
+    clientOrderId: "bsb-paper-link-05",
+    exchangeOrderId: "paper-10f4429cb301",
+    exchange: "bybit",
+    ccxtExchangeId: "bybit",
+    marketType: "swap",
+    mode: "paper",
+    symbol: "LINKUSDT",
+    ccxtSymbol: "LINK/USDT:USDT",
+    direction: "SHORT",
+    side: "sell",
+    orderType: "limit",
+    status: "CANCELED",
+    quantity: 25.0,
+    entryPrice: 22.4,
+    executedPrice: null,
+    notionalUsd: 560.0,
+    stopLoss: 23.0,
+    takeProfit: 20.6,
+    leverage: 5,
+    slOrderId: null,
+    tpOrderId: null,
+    idempotentReplay: false,
+    message: "Canceled before fill via RiskGuard operator override.",
+    createdAt: "2026-12-06T13:58:20Z",
+  },
+];
+
+export const INITIAL_EXECUTION_STATUS: ExecutionStatus = {
+  dataSource: "snapshot",
+  executionMode: "paper",
+  liveTradingConfirmed: false,
+  defaultExchange: "bybit",
+  defaultMarketType: "swap",
+  openPositionsCount: INITIAL_OPEN_POSITIONS.length,
+  dailyRealizedPnlUsd: 142.8,
+  maxOpenPositions: 5,
+  maxNotionalUsd: 2500,
+  maxRiskPerTradePct: 1.5,
+  maxDailyLossUsd: 500,
+  circuitBreakerTripped: false,
+  totalCcxtExchanges: TOTAL_CCXT_EXCHANGES,
+  featuredExchanges: FEATURED_EXECUTION_EXCHANGES,
+  openPositions: INITIAL_OPEN_POSITIONS,
+  recentOrders: INITIAL_EXECUTION_ORDERS,
+};
+
+function formatCcxtPair(
+  compactSymbol: string,
+  marketType: ExecutionMarketType,
+  quote = "USDT"
+): string {
+  const clean = compactSymbol.trim().toUpperCase();
+  if (clean.includes("/")) return clean;
+  const knownQuotes = [quote, "USDT", "USDC", "USD", "BTC", "ETH"];
+  let base = clean;
+  let resolvedQuote = quote;
+  for (const suffix of knownQuotes) {
+    if (clean.endsWith(suffix) && clean.length > suffix.length) {
+      base = clean.slice(0, -suffix.length);
+      resolvedQuote = suffix;
+      break;
+    }
+  }
+  return marketType === "spot"
+    ? `${base}/${resolvedQuote}`
+    : `${base}/${resolvedQuote}:${resolvedQuote}`;
+}
+
+export function resolveOfflineCcxtId(
+  exchangeId: string,
+  marketType: ExecutionMarketType
+): { exchange: string; ccxtExchangeId: string; quote: string } {
+  const norm = exchangeId.trim().toLowerCase() || "bybit";
+  const featured = FEATURED_EXECUTION_EXCHANGES.find(
+    (item) =>
+      item.exchange === norm ||
+      item.swapCcxtId === norm ||
+      item.spotCcxtId === norm
+  );
+  if (featured) {
+    return {
+      exchange: featured.exchange,
+      ccxtExchangeId:
+        marketType === "swap"
+          ? featured.swapCcxtId ?? featured.exchange
+          : featured.spotCcxtId ?? featured.exchange,
+      quote: featured.defaultQuote,
+    };
+  }
+  return { exchange: norm, ccxtExchangeId: norm, quote: "USDT" };
+}
+
+export function buildDeterministicExecutionOrder(
+  payload: ExecutionOrderRequestPayload
+): ExecutionOrder {
+  const marketType: ExecutionMarketType =
+    payload.market_type === "spot" ? "spot" : "swap";
+  const direction = payload.direction === "SHORT" ? "SHORT" : "LONG";
+  const orderType = payload.order_type === "limit" ? "limit" : "market";
+  const symbol = (payload.symbol || "BTCUSDT").trim().toUpperCase();
+  const { exchange, ccxtExchangeId, quote } = resolveOfflineCcxtId(
+    payload.exchange || "bybit",
+    marketType
+  );
+  const entryPrice =
+    typeof payload.entry_price === "number" && payload.entry_price > 0
+      ? payload.entry_price
+      : symbolBasePrice(symbol);
+  const notionalUsd =
+    typeof payload.notional_usd === "number" && payload.notional_usd > 0
+      ? payload.notional_usd
+      : 500;
+  const quantity =
+    typeof payload.quantity === "number" && payload.quantity > 0
+      ? payload.quantity
+      : roundTo(notionalUsd / entryPrice, 6);
+  const clientOrderId =
+    payload.client_order_id?.trim() ||
+    `bsb-${Math.random().toString(16).slice(2, 10)}`;
+  const status = orderType === "market" ? "FILLED" : "OPEN";
+
+  return {
+    clientOrderId,
+    exchangeOrderId: `paper-${Math.random().toString(16).slice(2, 14)}`,
+    exchange,
+    ccxtExchangeId,
+    marketType,
+    mode: "paper",
+    symbol,
+    ccxtSymbol: formatCcxtPair(symbol, marketType, quote),
+    direction,
+    side:
+      payload.reduce_only
+        ? direction === "LONG"
+          ? "sell"
+          : "buy"
+        : direction === "LONG"
+        ? "buy"
+        : "sell",
+    orderType,
+    status,
+    quantity,
+    entryPrice,
+    executedPrice: orderType === "market" ? entryPrice : null,
+    notionalUsd: roundTo(notionalUsd, 2),
+    stopLoss: payload.stop_loss ?? null,
+    takeProfit: payload.take_profit ?? null,
+    leverage: payload.leverage ?? (marketType === "swap" ? 5 : 1),
+    slOrderId:
+      payload.stop_loss != null ? `paper-sl-${clientOrderId.slice(-6)}` : null,
+    tpOrderId:
+      payload.take_profit != null ? `paper-tp-${clientOrderId.slice(-6)}` : null,
+    idempotentReplay: false,
+    message:
+      orderType === "market"
+        ? `Paper bracket filled on ${ccxtExchangeId} (${marketType}).`
+        : `Resting limit order open on ${ccxtExchangeId} (${marketType}).`,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+// In-memory offline showcase ledger so Next.js API route interactions persist across refreshes in dev
+let offlineExecutionStore: ExecutionStatus = {
+  ...INITIAL_EXECUTION_STATUS,
+  openPositions: [...INITIAL_OPEN_POSITIONS],
+  recentOrders: [...INITIAL_EXECUTION_ORDERS],
+};
+
+export function getOfflineExecutionSnapshot(): ExecutionStatus {
+  return {
+    ...offlineExecutionStore,
+    openPositionsCount: offlineExecutionStore.openPositions.length,
+    openPositions: [...offlineExecutionStore.openPositions],
+    recentOrders: [...offlineExecutionStore.recentOrders],
+  };
+}
+
+export function submitOfflineExecutionOrder(
+  payload: ExecutionOrderRequestPayload
+): { order?: ExecutionOrder; error?: string } {
+  const marketType: ExecutionMarketType =
+    payload.market_type === "spot" ? "spot" : "swap";
+  const direction = payload.direction === "SHORT" ? "SHORT" : "LONG";
+  const notional = payload.notional_usd ?? 500;
+  const entry = payload.entry_price ?? symbolBasePrice(payload.symbol || "BTCUSDT");
+
+  if (marketType === "spot" && direction === "SHORT" && !payload.reduce_only) {
+    return {
+      error: "SHORT positions are blocked on spot markets; switch to swap.",
+    };
+  }
+  if (notional > offlineExecutionStore.maxNotionalUsd) {
+    return {
+      error: `Order notional $${notional.toFixed(2)} exceeds max_notional_usd ($${offlineExecutionStore.maxNotionalUsd.toFixed(2)}).`,
+    };
+  }
+  if (
+    !payload.reduce_only &&
+    offlineExecutionStore.openPositions.length >=
+      offlineExecutionStore.maxOpenPositions
+  ) {
+    return {
+      error: `Maximum open positions reached (${offlineExecutionStore.openPositions.length}/${offlineExecutionStore.maxOpenPositions}).`,
+    };
+  }
+  if (payload.stop_loss != null) {
+    if (direction === "LONG" && payload.stop_loss >= entry) {
+      return {
+        error: `LONG stop_loss (${payload.stop_loss}) must be below entry_price (${entry}).`,
+      };
+    }
+    if (direction === "SHORT" && payload.stop_loss <= entry) {
+      return {
+        error: `SHORT stop_loss (${payload.stop_loss}) must be above entry_price (${entry}).`,
+      };
+    }
+  }
+  if (payload.take_profit != null) {
+    if (direction === "LONG" && payload.take_profit <= entry) {
+      return {
+        error: `LONG take_profit (${payload.take_profit}) must be above entry_price (${entry}).`,
+      };
+    }
+    if (direction === "SHORT" && payload.take_profit >= entry) {
+      return {
+        error: `SHORT take_profit (${payload.take_profit}) must be below entry_price (${entry}).`,
+      };
+    }
+  }
+
+  const cid = payload.client_order_id?.trim();
+  if (cid) {
+    const existing = offlineExecutionStore.recentOrders.find(
+      (o) => o.clientOrderId === cid
+    );
+    if (existing) {
+      return {
+        order: {
+          ...existing,
+          idempotentReplay: true,
+          message: "Idempotent replay: returning previously persisted order.",
+        },
+      };
+    }
+  }
+
+  const created = buildDeterministicExecutionOrder(payload);
+  offlineExecutionStore = {
+    ...offlineExecutionStore,
+    recentOrders: [created, ...offlineExecutionStore.recentOrders].slice(0, 50),
+  };
+
+  if (created.status === "FILLED" && !payload.reduce_only) {
+    const posKey = `paper:${created.exchange}:${created.marketType}:${created.symbol}:${created.direction}`;
+    const newPos: ExecutionPosition = {
+      positionKey: posKey,
+      exchange: created.exchange,
+      ccxtExchangeId: created.ccxtExchangeId,
+      marketType: created.marketType,
+      mode: "paper",
+      symbol: created.symbol,
+      ccxtSymbol: created.ccxtSymbol,
+      direction: created.direction,
+      status: "OPEN",
+      quantity: created.quantity,
+      entryPrice: created.executedPrice ?? created.entryPrice ?? entry,
+      notionalUsd: created.notionalUsd ?? notional,
+      unrealizedPnlUsd: 0,
+      stopLoss: created.stopLoss,
+      takeProfit: created.takeProfit,
+      leverage: created.leverage,
+      clientOrderId: created.clientOrderId,
+      openedAt: created.createdAt,
+    };
+    const filtered = offlineExecutionStore.openPositions.filter(
+      (p) => p.positionKey !== posKey
+    );
+    offlineExecutionStore = {
+      ...offlineExecutionStore,
+      openPositions: [newPos, ...filtered],
+      openPositionsCount: filtered.length + 1,
+    };
+  }
+
+  return { order: created };
+}
+
+export function cancelOfflineExecutionOrder(
+  clientOrderId: string
+): ExecutionOrder {
+  const found = offlineExecutionStore.recentOrders.find(
+    (o) => o.clientOrderId === clientOrderId
+  );
+  if (found) {
+    const updated: ExecutionOrder = {
+      ...found,
+      status: "CANCELED",
+      message: "Canceled in paper dry-run order ledger.",
+    };
+    offlineExecutionStore = {
+      ...offlineExecutionStore,
+      recentOrders: offlineExecutionStore.recentOrders.map((o) =>
+        o.clientOrderId === clientOrderId ? updated : o
+      ),
+    };
+    return updated;
+  }
+  return {
+    clientOrderId,
+    exchangeOrderId: null,
+    exchange: "bybit",
+    ccxtExchangeId: "bybit",
+    marketType: "swap",
+    mode: "paper",
+    symbol: "BTCUSDT",
+    ccxtSymbol: "BTC/USDT:USDT",
+    direction: "LONG",
+    side: "buy",
+    orderType: "limit",
+    status: "CANCELED",
+    quantity: 0,
+    entryPrice: null,
+    executedPrice: null,
+    notionalUsd: null,
+    stopLoss: null,
+    takeProfit: null,
+    leverage: null,
+    slOrderId: null,
+    tpOrderId: null,
+    idempotentReplay: false,
+    message: "Order marked CANCELED in paper dry-run ledger.",
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export function flattenOfflineExecutionPositions(
+  payload: FlattenPositionsRequestPayload = {}
+): ExecutionPosition[] {
+  const normExchange = payload.exchange?.trim().toLowerCase();
+  const normSymbol = payload.symbol?.trim().toUpperCase();
+  const normMarket = payload.market_type;
+
+  const toClose: ExecutionPosition[] = [];
+  const remaining: ExecutionPosition[] = [];
+
+  for (const pos of offlineExecutionStore.openPositions) {
+    const matchesExchange = !normExchange || pos.exchange === normExchange;
+    const matchesSymbol = !normSymbol || pos.symbol === normSymbol;
+    const matchesMarket = !normMarket || pos.marketType === normMarket;
+    if (matchesExchange && matchesSymbol && matchesMarket) {
+      toClose.push({ ...pos, status: "CLOSED" });
+    } else {
+      remaining.push(pos);
+    }
+  }
+
+  const closeOrders: ExecutionOrder[] = toClose.map((pos) => ({
+    clientOrderId: `flatten-${pos.symbol.toLowerCase()}-${Math.random().toString(16).slice(2, 8)}`,
+    exchangeOrderId: `paper-flat-${Math.random().toString(16).slice(2, 10)}`,
+    exchange: pos.exchange,
+    ccxtExchangeId: pos.ccxtExchangeId,
+    marketType: pos.marketType,
+    mode: "paper",
+    symbol: pos.symbol,
+    ccxtSymbol: pos.ccxtSymbol,
+    direction: pos.direction,
+    side: pos.direction === "LONG" ? "sell" : "buy",
+    orderType: "market",
+    status: "FILLED",
+    quantity: pos.quantity,
+    entryPrice: pos.entryPrice,
+    executedPrice: pos.entryPrice,
+    notionalUsd: pos.notionalUsd,
+    stopLoss: null,
+    takeProfit: null,
+    leverage: pos.leverage,
+    slOrderId: null,
+    tpOrderId: null,
+    idempotentReplay: false,
+    message: "Flattened open position via paper RiskGuard.",
+    createdAt: new Date().toISOString(),
+  }));
+
+  offlineExecutionStore = {
+    ...offlineExecutionStore,
+    openPositions: remaining,
+    openPositionsCount: remaining.length,
+    recentOrders: [...closeOrders, ...offlineExecutionStore.recentOrders].slice(
+      0,
+      50
+    ),
+  };
+
+  return toClose;
+}

@@ -2,7 +2,7 @@
 
 from typing import Any, Dict, List, Tuple
 
-from bybit_scanner.strategy import backtester, mtf_confluence, walk_forward, zigzag_fib
+from bybit_scanner.strategy import backtester, mtf_confluence, regime, walk_forward, zigzag_fib
 
 
 def build_long_hh_lh_hh_series(
@@ -379,3 +379,110 @@ def test_walk_forward_suite_matrix_and_chronological_folds() -> None:
         assert curr_fold["is_range"][1] == curr_fold["oos_range"][0]
     assert isinstance(suite["stability_ratio"], float)
     assert "total_return_pct" in suite["oos_summary"]
+
+
+def test_v3_regime_adx_causal_alignment_and_signals() -> None:
+    ltf_candles = backtester.generate_synthetic_bybit_candles(count=960, seed=19, interval_seconds=900)
+    macro_candles = backtester.resample_ohlcv_candles(ltf_candles, group_size=16)  # 4h bars
+    ltf_ts = [bar["timestamp"] for bar in ltf_candles]
+
+    base_regimes = regime.align_macro_regimes_for_ltf(
+        ltf_timestamps=ltf_ts,
+        macro_candles=macro_candles,
+        ltf_interval_ms=900_000,
+        macro_interval_ms=14_400_000,
+        adx_period=14,
+        adx_min=18.0,
+    )
+    assert len(base_regimes) == len(ltf_ts)
+    assert base_regimes[0]["warmup"] is True
+    assert base_regimes[0]["regime"] == "CHOP_NEUTRAL"
+
+    perturbed_macro = [dict(bar) for bar in macro_candles]
+    split_macro = len(perturbed_macro) // 2
+    for idx in range(split_macro, len(perturbed_macro)):
+        perturbed_macro[idx]["high"] *= 2.2
+        perturbed_macro[idx]["low"] *= 0.4
+        perturbed_macro[idx]["close"] *= 1.8
+
+    perturbed_regimes = regime.align_macro_regimes_for_ltf(
+        ltf_timestamps=ltf_ts,
+        macro_candles=perturbed_macro,
+        ltf_interval_ms=900_000,
+        macro_interval_ms=14_400_000,
+        adx_period=14,
+        adx_min=18.0,
+    )
+    cutoff_ltf = split_macro * 16 - 16
+    assert base_regimes[:cutoff_ltf] == perturbed_regimes[:cutoff_ltf]
+
+    assert regime.passes_regime_gate("LONG", {"regime": "BULLISH_TREND", "adx": 24.0}, min_adx=18.0) is True
+    assert regime.passes_regime_gate("LONG", {"regime": "BEARISH_TREND", "adx": 24.0}, min_adx=18.0) is False
+    assert regime.passes_regime_gate("SHORT", {"regime": "CHOP_NEUTRAL", "adx": 25.0}, min_adx=18.0) is False
+    assert regime.passes_regime_gate("LONG", {"regime": "BULLISH_TREND", "adx": 14.0}, min_adx=18.0) is False
+
+    # Construct a trending 4h regime directly
+    bull_closes = [100.0 + i * 1.4 for i in range(65)]
+    bull_highs = [c + 1.2 for c in bull_closes]
+    bull_lows = [c - 0.8 for c in bull_closes]
+    bull_state = regime.compute_macro_4h_regime(bull_closes, bull_highs, bull_lows, adx_min=18.0)
+    assert bull_state["regime"] == "BULLISH_TREND"
+    assert bull_state["adx"] >= 18.0
+
+    v3_c, v3_h, v3_l = build_v2_long_series()
+    sig_ok = zigzag_fib.evaluate_signals(
+        v3_c,
+        v3_h,
+        v3_l,
+        zigzag_period=2,
+        strategy_version="v3",
+        min_adx=5.0,
+        trailing_entry_offset_pct=0.003,
+    )
+    assert sig_ok["signal"] == "long"
+    assert sig_ok["version"] == "v3"
+    assert sig_ok["delayed_entry_trigger"] > sig_ok["entry"]
+    assert sig_ok["adx14"] >= 5.0
+
+    sig_blocked = zigzag_fib.evaluate_signals(
+        v3_c,
+        v3_h,
+        v3_l,
+        zigzag_period=2,
+        strategy_version="v3",
+        min_adx=99.0,
+    )
+    assert sig_blocked["signal"] == "none"
+
+
+def test_v3_backtester_delayed_entry_chandelier_and_finetune_grid() -> None:
+    candles = backtester.generate_synthetic_bybit_candles(count=480, seed=42)
+    bt_v3 = backtester.run_zigzag_fib_backtest(
+        candles=candles,
+        zigzag_period=5,
+        strategy_version="v3",
+        mtf_enabled=True,
+        trailing_stop=True,
+        adx_min=12.0,
+    )
+    assert bt_v3["strategy_version"] == "v3"
+    assert bt_v3["breakeven_r"] == 1.5
+    assert bt_v3["chandelier_atr_mult"] == 3.2
+    assert bt_v3["delayed_entry"] is True
+    assert bt_v3["macro_regime_enabled"] is True
+    assert len(bt_v3["equity_curve"]) == 480
+
+    grid = walk_forward.run_v3_finetune_grid(
+        candles=candles[:260],
+        zigzag_period=5,
+        chandelier_atr_mults=(2.5, 3.0, 3.2, 3.8),
+        breakeven_rs=(1.2, 1.5, 1.8),
+        trailing_entry_offsets=(0.002, 0.003, 0.005),
+        adx_mins=(18.0,),
+    )
+    assert grid["strategy_version"] == "v3"
+    assert grid["total_combinations"] == 36
+    assert len(grid["cells"]) == 36
+    assert "chandelier_atr_mult" in grid["recommended_params"]
+    assert "breakeven_r" in grid["recommended_params"]
+    assert "trailing_entry_offset_pct" in grid["recommended_params"]

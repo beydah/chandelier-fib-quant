@@ -74,7 +74,7 @@ def test_dockerfile_and_compose_hardening() -> None:
     assert any("3001:3000" in str(p) for p in services["grafana"]["ports"])
 
 
-def test_grafana_dashboard_references_all_10_scanner_metrics() -> None:
+def test_grafana_dashboard_references_all_13_scanner_metrics() -> None:
     dashboard_path = REPO_ROOT / "deploy" / "grafana" / "bybit-scanner-dashboard.json"
     dashboard_raw = dashboard_path.read_text(encoding="utf-8")
     dashboard_json = json.loads(dashboard_raw)
@@ -84,7 +84,7 @@ def test_grafana_dashboard_references_all_10_scanner_metrics() -> None:
         family.name if not (family.type == "counter" and not family.name.endswith("_total")) else f"{family.name}_total"
         for family in telemetry.REGISTRY.collect()
     }
-    assert len(expected_metrics) == 10
+    assert len(expected_metrics) == 13
     for metric_name in expected_metrics:
         assert metric_name in dashboard_raw, f"Missing {metric_name} in Grafana dashboard"
 
@@ -113,6 +113,7 @@ def test_showcase_assets_present_and_gif_valid() -> None:
         "02-zigzag-fibonacci-inspector.png",
         "03-non-repainting-backtest.png",
         "04-streams-telemetry-settings.png",
+        "05-multi-exchange-execution.png",
     ]
     for filename in expected_pngs:
         png_path = showcase_dir / filename
@@ -124,4 +125,4 @@ def test_showcase_assets_present_and_gif_valid() -> None:
     assert gif_path.stat().st_size < 8 * 1024 * 1024
     with Image.open(gif_path) as gif_img:
         n_frames = getattr(gif_img, "n_frames", 1)
-    assert n_frames > 150
+    assert n_frames >= 180

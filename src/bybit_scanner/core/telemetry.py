@@ -81,6 +81,25 @@ scanner_gemini_latency_seconds = Histogram(
     registry=REGISTRY,
 )
 
+scanner_orders_routed_total = Counter(
+    "scanner_orders_routed_total",
+    "Total multi-exchange orders routed partitioned by exchange, mode, and status.",
+    labelnames=["exchange", "mode", "status"],
+    registry=REGISTRY,
+)
+
+scanner_sse_clients_active = Gauge(
+    "scanner_sse_clients_active",
+    "Number of currently connected Server-Sent Events (SSE) clients.",
+    registry=REGISTRY,
+)
+
+scanner_ws_warmup_bars_total = Counter(
+    "scanner_ws_warmup_bars_total",
+    "Total historical OHLCV bars pre-loaded into WebSocket kline buffers during warm-up.",
+    registry=REGISTRY,
+)
+
 _START_MONOTONIC = time.monotonic()
 _OTEL_LOCK = threading.Lock()
 _OTEL_INITIALIZED = False
@@ -205,6 +224,9 @@ _METRIC_UNITS: Dict[str, str] = {
     "scanner_ws_triggered_scans_total": "scans",
     "scanner_gemini_requests_total": "requests",
     "scanner_gemini_latency_seconds": "seconds",
+    "scanner_orders_routed_total": "orders",
+    "scanner_sse_clients_active": "clients",
+    "scanner_ws_warmup_bars_total": "bars",
 }
 
 

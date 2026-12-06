@@ -122,6 +122,16 @@ export function TelemetryView({
             </div>
             <Separator />
             <div className="flex items-center justify-between py-2 text-xs">
+              <span className="text-muted-foreground">WS Warm-Up Seeded Bars</span>
+              <span
+                data-testid="ws-warmed-bars"
+                className="font-mono font-medium text-emerald-600 dark:text-emerald-400 tabular-nums-data"
+              >
+                {stream.warmedBarsTotal.toLocaleString("en-US")}
+              </span>
+            </div>
+            <Separator />
+            <div className="flex items-center justify-between py-2 text-xs">
               <span className="text-muted-foreground">Reconnects (24h)</span>
               <span className="font-mono tabular-nums-data">
                 {stream.reconnects24h}

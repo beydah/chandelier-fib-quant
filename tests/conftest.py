@@ -22,6 +22,7 @@ import pytest  # noqa: E402
 
 from bybit_scanner.core import config as core_config  # noqa: E402
 from bybit_scanner.core import database as db  # noqa: E402
+from bybit_scanner.execution import reset_execution_router  # noqa: E402
 from bybit_scanner.market import bybit_client, scanner_service, stream_manager  # noqa: E402
 
 
@@ -36,13 +37,24 @@ def isolated_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "GEMINI_MODEL",
         "BYBIT_MAIN_API_KEY",
         "BYBIT_MAIN_SECRET_KEY",
+        "BYBIT_API_KEY",
+        "BYBIT_API_SECRET",
+        "BYBIT_TESTNET",
         "BYBIT_WS_URL",
+        "BINANCE_API_KEY",
+        "BINANCE_API_SECRET",
         "TELEGRAM_BOT_TOKEN",
         "TELEGRAM_USER_ID",
         "METRICS_ENABLED",
         "OTEL_ENABLED",
         "CORS_ORIGINS",
         "API_CORS_ORIGINS",
+        "EXECUTION_MODE",
+        "LIVE_TRADING_CONFIRMED",
+        "MAX_OPEN_POSITIONS",
+        "MAX_NOTIONAL_USD",
+        "MAX_RISK_PER_TRADE_PCT",
+        "MAX_DAILY_LOSS_USD",
     ):
         monkeypatch.delenv(env_key, raising=False)
 
@@ -50,6 +62,7 @@ def isolated_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     bybit_client.reset_session()
     scanner_service.clear_signal_cooldowns()
     stream_manager.reset_stream_manager()
+    reset_execution_router()
     db.init_db(str(test_db))
 
     yield test_db
@@ -60,4 +73,5 @@ def isolated_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     scanner_service.clear_signal_cooldowns()
     bybit_client.reset_session()
     stream_manager.reset_stream_manager()
+    reset_execution_router()
     core_config.clear_config_cache()

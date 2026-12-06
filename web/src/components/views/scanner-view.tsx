@@ -3,6 +3,7 @@
 import * as React from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
   CheckCircle2,
   Loader2,
   Search,
@@ -30,6 +31,7 @@ import { evaluateSignalWithGemini } from "@/lib/api-client";
 import { GEMINI_CONFLUENCE_BY_SYMBOL } from "@/lib/demo-data";
 import type {
   GeminiConfluenceAssessment,
+  RoutedSignalDraft,
   ScannerSignal,
   SignalDirection,
   SymbolTicker,
@@ -41,6 +43,7 @@ interface ScannerViewProps {
   selectedSymbol: SymbolTicker;
   onSelectSymbol: (symbol: SymbolTicker) => void;
   onInspectSymbol: (symbol: SymbolTicker) => void;
+  onRouteSignal?: (signal: RoutedSignalDraft) => void;
 }
 
 export function ScannerView({
@@ -48,15 +51,26 @@ export function ScannerView({
   selectedSymbol,
   onSelectSymbol,
   onInspectSymbol,
+  onRouteSignal,
 }: ScannerViewProps) {
   const [directionFilter, setDirectionFilter] = React.useState<
     "ALL" | SignalDirection
   >("ALL");
   const [searchQuery, setSearchQuery] = React.useState("");
   const [evaluating, setEvaluating] = React.useState(false);
+  const [selectedSignalId, setSelectedSignalId] = React.useState<string | null>(
+    null
+  );
   const [evaluationsBySymbol, setEvaluationsBySymbol] = React.useState<
     Record<SymbolTicker, GeminiConfluenceAssessment>
   >(GEMINI_CONFLUENCE_BY_SYMBOL);
+
+  React.useEffect(() => {
+    const match = signals.find((sig) => sig.symbol === selectedSymbol);
+    if (match) {
+      setSelectedSignalId(match.id);
+    }
+  }, [selectedSymbol, signals]);
 
   const filteredSignals = React.useMemo(() => {
     const q = searchQuery.trim().toUpperCase();
@@ -73,8 +87,11 @@ export function ScannerView({
 
   const assessment = evaluationsBySymbol[selectedSymbol];
   const activeSignal = React.useMemo(
-    () => signals.find((sig) => sig.symbol === selectedSymbol),
-    [signals, selectedSymbol]
+    () =>
+      signals.find((sig) => sig.id === selectedSignalId) ??
+      signals.find((sig) => sig.symbol === selectedSymbol) ??
+      signals[0],
+    [signals, selectedSignalId, selectedSymbol]
   );
 
   async function handleEvaluateGemini() {
@@ -182,18 +199,19 @@ export function ScannerView({
                     sig.symbol === "BTCUSDT" ||
                     sig.symbol === "ETHUSDT" ||
                     sig.symbol === "SOLUSDT";
-                  const isSelected = sig.symbol === selectedSymbol;
+                  const isSelected = activeSignal?.id === sig.id;
 
                   return (
                     <TableRow
                       key={sig.id}
                       onClick={() => {
+                        setSelectedSignalId(sig.id);
                         if (isWatched) {
                           onSelectSymbol(sig.symbol as SymbolTicker);
                         }
                       }}
                       className={cn(
-                        isWatched && "cursor-pointer",
+                        "cursor-pointer",
                         isSelected && "bg-muted/60"
                       )}
                     >
@@ -298,26 +316,50 @@ export function ScannerView({
                 {assessment.mtfAligned ? "1h MTF Aligned" : "1h MTF Divergent"}
               </Badge>
             </div>
-            <Button
-              size="xs"
-              variant="secondary"
-              data-testid="btn-evaluate-gemini"
-              aria-busy={evaluating}
-              disabled={evaluating}
-              onClick={handleEvaluateGemini}
-            >
-              {evaluating ? (
-                <>
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                  <span>Evaluating...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="h-3 w-3" aria-hidden="true" />
-                  <span>Evaluate with Gemini 3.8</span>
-                </>
-              )}
-            </Button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onRouteSignal && activeSignal ? (
+                <Button
+                  size="xs"
+                  variant="default"
+                  data-testid="btn-route-signal"
+                  onClick={() =>
+                    onRouteSignal({
+                      symbol: activeSignal.symbol,
+                      direction: activeSignal.direction,
+                      entryPrice: activeSignal.price,
+                      stopLoss: activeSignal.stopLoss,
+                      takeProfit: activeSignal.takeProfit,
+                      rrRatio: activeSignal.rrRatio,
+                      pattern: activeSignal.pattern,
+                      period: activeSignal.period,
+                    })
+                  }
+                >
+                  <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                  <span>Route Order</span>
+                </Button>
+              ) : null}
+              <Button
+                size="xs"
+                variant="secondary"
+                data-testid="btn-evaluate-gemini"
+                aria-busy={evaluating}
+                disabled={evaluating}
+                onClick={handleEvaluateGemini}
+              >
+                {evaluating ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    <span>Evaluating...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3 w-3" aria-hidden="true" />
+                    <span>Evaluate with Gemini 3.8</span>
+                  </>
+                )}
+              </Button>
+            </div>
           </div>
         </CardHeader>
         <CardContent className="pt-4">

@@ -1,9 +1,13 @@
 import {
   buildDeterministicBacktest,
+  buildDeterministicExecutionOrder,
   buildDeterministicGeminiEvaluation,
   buildDeterministicWalkForward,
+  cancelOfflineExecutionOrder,
+  flattenOfflineExecutionPositions,
   GEMINI_CONFLUENCE_BY_SYMBOL,
   INITIAL_CONTROL_PLANE_SNAPSHOT,
+  INITIAL_EXECUTION_STATUS,
 } from "./demo-data";
 import type {
   BacktestEquityPoint,
@@ -12,7 +16,16 @@ import type {
   BacktestTradeRecord,
   ControlPlaneSnapshot,
   EvaluateSignalRequestPayload,
+  ExecutionExchangeProfile,
+  ExecutionMarketType,
+  ExecutionMode,
+  ExecutionOrder,
+  ExecutionOrderRequestPayload,
+  ExecutionOrderStatus,
+  ExecutionPosition,
+  ExecutionStatus,
   FibLevels,
+  FlattenPositionsRequestPayload,
   GeminiConfluenceAssessment,
   ScannerSettings,
   ScannerSignal,
@@ -149,14 +162,23 @@ function normalizeSignal(
   };
 }
 
+function normalizeStrategyVersion(
+  value: unknown,
+  fallback: StrategyVersion
+): StrategyVersion {
+  if (value === "v1" || value === "v2" || value === "v3") return value;
+  return fallback;
+}
+
 function normalizeSettings(
   raw: AnyRecord | null,
   fallback: ScannerSettings
 ): ScannerSettings {
   if (!raw) return fallback;
-  const versionRaw = raw.strategy_version ?? raw.strategyVersion;
-  const strategyVersion: StrategyVersion =
-    versionRaw === "v1" ? "v1" : versionRaw === "v2" ? "v2" : fallback.strategy_version;
+  const strategyVersion = normalizeStrategyVersion(
+    raw.strategy_version ?? raw.strategyVersion,
+    fallback.strategy_version
+  );
 
   return {
     parity: asStr(raw.parity, fallback.parity),
@@ -253,6 +275,10 @@ function normalizeStreamStatus(
     wsTriggeredScans: asNum(
       raw.wsTriggeredScans ?? raw.ws_triggered_scans,
       wsTriggeredFallback
+    ),
+    warmedBarsTotal: asNum(
+      raw.warmedBarsTotal ?? raw.warmed_bars_total,
+      fallback.warmedBarsTotal
     ),
   };
 }
@@ -480,8 +506,10 @@ function normalizeBacktestResponse(
   const dataSource: "live" | "snapshot" =
     raw.dataSource === "snapshot" ? "snapshot" : "live";
   const symbol = asStr(raw.symbol, payload.symbol).toUpperCase();
-  const strategyVersion: StrategyVersion =
-    (raw.strategyVersion ?? raw.strategy_version) === "v1" ? "v1" : "v2";
+  const strategyVersion = normalizeStrategyVersion(
+    raw.strategyVersion ?? raw.strategy_version,
+    payload.strategy_version
+  );
   const mtfEnabled = asBool(
     raw.mtfEnabled ?? raw.mtf_enabled,
     payload.mtf_enabled
@@ -813,8 +841,10 @@ function normalizeWalkForwardResponse(
 
   return {
     symbol: asStr(raw.symbol, payload.symbol).toUpperCase(),
-    strategyVersion:
-      (raw.strategyVersion ?? raw.strategy_version) === "v1" ? "v1" : "v2",
+    strategyVersion: normalizeStrategyVersion(
+      raw.strategyVersion ?? raw.strategy_version,
+      payload.strategy_version
+    ),
     mtfEnabled: asBool(raw.mtfEnabled ?? raw.mtf_enabled, payload.mtf_enabled),
     trailingStop: asBool(
       raw.trailingStop ?? raw.trailing_stop ?? raw.trailing_stop_enabled,
@@ -914,4 +944,342 @@ export async function runWalkForwardMatrix(
     return normalizeWalkForwardResponse(response, payload);
   }
   return buildDeterministicWalkForward(payload);
+}
+
+function normalizeOrderStatus(value: unknown): ExecutionOrderStatus {
+  const upper = typeof value === "string" ? value.trim().toUpperCase() : "";
+  if (upper === "NEW" || upper === "PENDING") return "NEW";
+  if (upper === "OPEN" || upper === "SUBMITTED" || upper === "PARTIAL") {
+    return "OPEN";
+  }
+  if (upper === "FILLED" || upper === "CLOSED") return "FILLED";
+  if (upper === "CANCELED" || upper === "CANCELLED" || upper === "REJECTED") {
+    return "CANCELED";
+  }
+  return "OPEN";
+}
+
+function normalizeExchangeProfile(raw: AnyRecord): ExecutionExchangeProfile {
+  return {
+    exchange: asStr(raw.exchange, "bybit").toLowerCase(),
+    displayName: asStr(raw.displayName ?? raw.display_name, "Bybit"),
+    featured: asBool(raw.featured, true),
+    swapCcxtId:
+      typeof (raw.swapCcxtId ?? raw.swap_ccxt_id) === "string"
+        ? String(raw.swapCcxtId ?? raw.swap_ccxt_id)
+        : null,
+    spotCcxtId:
+      typeof (raw.spotCcxtId ?? raw.spot_ccxt_id) === "string"
+        ? String(raw.spotCcxtId ?? raw.spot_ccxt_id)
+        : null,
+    supportsSwap: asBool(raw.supportsSwap ?? raw.supports_swap, true),
+    supportsSpot: asBool(raw.supportsSpot ?? raw.supports_spot, true),
+    requiresPassword: asBool(raw.requiresPassword ?? raw.requires_password, false),
+    credentialsConfigured: asBool(
+      raw.credentialsConfigured ?? raw.credentials_configured,
+      false
+    ),
+    sandboxConfigured: asBool(
+      raw.sandboxConfigured ?? raw.sandbox_configured,
+      false
+    ),
+    defaultQuote: asStr(raw.defaultQuote ?? raw.default_quote, "USDT"),
+  };
+}
+
+function normalizeExecutionOrder(raw: AnyRecord): ExecutionOrder {
+  const direction = normalizeDirection(raw.direction, "LONG");
+  const marketRaw = String(raw.marketType ?? raw.market_type ?? "swap").toLowerCase();
+  const marketType: ExecutionMarketType = marketRaw === "spot" ? "spot" : "swap";
+  const modeRaw = String(raw.mode ?? "paper").toLowerCase();
+  const mode: ExecutionMode = modeRaw === "live" ? "live" : "paper";
+  const sideRaw = String(raw.side ?? (direction === "LONG" ? "buy" : "sell")).toLowerCase();
+  const side: "buy" | "sell" = sideRaw === "sell" ? "sell" : "buy";
+  const orderTypeRaw = String(raw.orderType ?? raw.order_type ?? "market").toLowerCase();
+  const orderType: "market" | "limit" = orderTypeRaw === "limit" ? "limit" : "market";
+
+  const entryRaw = raw.entryPrice ?? raw.entry_price;
+  const execRaw = raw.executedPrice ?? raw.executed_price;
+  const notionalRaw = raw.notionalUsd ?? raw.notional_usd;
+  const slRaw = raw.stopLoss ?? raw.stop_loss;
+  const tpRaw = raw.takeProfit ?? raw.take_profit;
+  const levRaw = raw.leverage;
+
+  return {
+    clientOrderId: asStr(raw.clientOrderId ?? raw.client_order_id, `bsb-${Date.now()}`),
+    exchangeOrderId:
+      typeof (raw.exchangeOrderId ?? raw.exchange_order_id) === "string"
+        ? String(raw.exchangeOrderId ?? raw.exchange_order_id)
+        : null,
+    exchange: asStr(raw.exchange, "bybit").toLowerCase(),
+    ccxtExchangeId: asStr(raw.ccxtExchangeId ?? raw.ccxt_exchange_id, "bybit"),
+    marketType,
+    mode,
+    symbol: asStr(raw.symbol, "BTCUSDT").toUpperCase(),
+    ccxtSymbol: asStr(raw.ccxtSymbol ?? raw.ccxt_symbol, "BTC/USDT:USDT"),
+    direction,
+    side,
+    orderType,
+    status: normalizeOrderStatus(raw.status),
+    quantity: asNum(raw.quantity, 0),
+    entryPrice: entryRaw != null ? asNum(entryRaw, 0) : null,
+    executedPrice: execRaw != null ? asNum(execRaw, 0) : null,
+    notionalUsd: notionalRaw != null ? asNum(notionalRaw, 0) : null,
+    stopLoss: slRaw != null ? asNum(slRaw, 0) : null,
+    takeProfit: tpRaw != null ? asNum(tpRaw, 0) : null,
+    leverage: levRaw != null ? asNum(levRaw, 1) : null,
+    slOrderId:
+      typeof (raw.slOrderId ?? raw.sl_order_id) === "string"
+        ? String(raw.slOrderId ?? raw.sl_order_id)
+        : null,
+    tpOrderId:
+      typeof (raw.tpOrderId ?? raw.tp_order_id) === "string"
+        ? String(raw.tpOrderId ?? raw.tp_order_id)
+        : null,
+    idempotentReplay: asBool(raw.idempotentReplay ?? raw.idempotent_replay, false),
+    message: typeof raw.message === "string" ? raw.message : null,
+    createdAt: asStr(raw.createdAt ?? raw.created_at, new Date().toISOString()),
+  };
+}
+
+function normalizeExecutionPosition(raw: AnyRecord): ExecutionPosition {
+  const direction = normalizeDirection(raw.direction, "LONG");
+  const marketRaw = String(raw.marketType ?? raw.market_type ?? "swap").toLowerCase();
+  const marketType: ExecutionMarketType = marketRaw === "spot" ? "spot" : "swap";
+  const modeRaw = String(raw.mode ?? "paper").toLowerCase();
+  const mode: ExecutionMode = modeRaw === "live" ? "live" : "paper";
+  const slRaw = raw.stopLoss ?? raw.stop_loss;
+  const tpRaw = raw.takeProfit ?? raw.take_profit;
+  const levRaw = raw.leverage;
+
+  return {
+    positionKey: asStr(
+      raw.positionKey ?? raw.position_key,
+      `${mode}:${asStr(raw.exchange, "bybit")}:${marketType}:${asStr(raw.symbol, "BTCUSDT")}:${direction}`
+    ),
+    exchange: asStr(raw.exchange, "bybit").toLowerCase(),
+    ccxtExchangeId: asStr(raw.ccxtExchangeId ?? raw.ccxt_exchange_id, "bybit"),
+    marketType,
+    mode,
+    symbol: asStr(raw.symbol, "BTCUSDT").toUpperCase(),
+    ccxtSymbol: asStr(raw.ccxtSymbol ?? raw.ccxt_symbol, "BTC/USDT:USDT"),
+    direction,
+    status: raw.status === "CLOSED" ? "CLOSED" : "OPEN",
+    quantity: asNum(raw.quantity, 0),
+    entryPrice: asNum(raw.entryPrice ?? raw.entry_price, 0),
+    notionalUsd: asNum(raw.notionalUsd ?? raw.notional_usd, 0),
+    unrealizedPnlUsd: asNum(raw.unrealizedPnlUsd ?? raw.unrealized_pnl_usd, 0),
+    stopLoss: slRaw != null ? asNum(slRaw, 0) : null,
+    takeProfit: tpRaw != null ? asNum(tpRaw, 0) : null,
+    leverage: levRaw != null ? asNum(levRaw, 1) : null,
+    clientOrderId:
+      typeof (raw.clientOrderId ?? raw.client_order_id) === "string"
+        ? String(raw.clientOrderId ?? raw.client_order_id)
+        : null,
+    openedAt: asStr(
+      raw.openedAt ?? raw.opened_at ?? raw.created_at,
+      new Date().toISOString()
+    ),
+  };
+}
+
+export async function fetchExecutionSnapshot(): Promise<ExecutionStatus> {
+  const response = await fetchJson<AnyRecord>("/api/v1/execution/status");
+  const fallback = INITIAL_EXECUTION_STATUS;
+  if (!response) {
+    return fallback;
+  }
+
+  const dataSource: "live" | "snapshot" =
+    response.dataSource === "snapshot" ? "snapshot" : "live";
+  const modeRaw = String(
+    response.executionMode ?? response.execution_mode ?? fallback.executionMode
+  ).toLowerCase();
+  const executionMode: ExecutionMode = modeRaw === "live" ? "live" : "paper";
+  const marketRaw = String(
+    response.defaultMarketType ??
+      response.default_market_type ??
+      fallback.defaultMarketType
+  ).toLowerCase();
+  const defaultMarketType: ExecutionMarketType =
+    marketRaw === "spot" ? "spot" : "swap";
+
+  const rawFeatured = Array.isArray(
+    response.featuredExchanges ?? response.featured_exchanges
+  )
+    ? ((response.featuredExchanges ?? response.featured_exchanges) as AnyRecord[])
+    : null;
+  const featuredExchanges =
+    rawFeatured && rawFeatured.length > 0
+      ? rawFeatured.map(normalizeExchangeProfile)
+      : fallback.featuredExchanges;
+
+  const rawPositions = Array.isArray(
+    response.openPositions ?? response.open_positions
+  )
+    ? ((response.openPositions ?? response.open_positions) as AnyRecord[])
+    : null;
+  const openPositions = rawPositions
+    ? rawPositions.map(normalizeExecutionPosition)
+    : fallback.openPositions;
+
+  const rawOrders = Array.isArray(
+    response.recentOrders ?? response.recent_orders
+  )
+    ? ((response.recentOrders ?? response.recent_orders) as AnyRecord[])
+    : null;
+  const recentOrders = rawOrders
+    ? rawOrders.map(normalizeExecutionOrder)
+    : fallback.recentOrders;
+
+  return {
+    dataSource,
+    executionMode,
+    liveTradingConfirmed: asBool(
+      response.liveTradingConfirmed ?? response.live_trading_confirmed,
+      fallback.liveTradingConfirmed
+    ),
+    defaultExchange: asStr(
+      response.defaultExchange ?? response.default_exchange,
+      fallback.defaultExchange
+    ).toLowerCase(),
+    defaultMarketType,
+    openPositionsCount: asNum(
+      response.openPositionsCount ?? response.open_positions_count,
+      openPositions.length
+    ),
+    dailyRealizedPnlUsd: asNum(
+      response.dailyRealizedPnlUsd ?? response.daily_realized_pnl_usd,
+      fallback.dailyRealizedPnlUsd
+    ),
+    maxOpenPositions: asNum(
+      response.maxOpenPositions ?? response.max_open_positions,
+      fallback.maxOpenPositions
+    ),
+    maxNotionalUsd: asNum(
+      response.maxNotionalUsd ?? response.max_notional_usd,
+      fallback.maxNotionalUsd
+    ),
+    maxRiskPerTradePct: asNum(
+      response.maxRiskPerTradePct ?? response.max_risk_per_trade_pct,
+      fallback.maxRiskPerTradePct
+    ),
+    maxDailyLossUsd: asNum(
+      response.maxDailyLossUsd ?? response.max_daily_loss_usd,
+      fallback.maxDailyLossUsd
+    ),
+    circuitBreakerTripped: asBool(
+      response.circuitBreakerTripped ?? response.circuit_breaker_tripped,
+      fallback.circuitBreakerTripped
+    ),
+    totalCcxtExchanges: asNum(
+      response.totalCcxtExchanges ?? response.supported_ccxt_exchanges_count,
+      fallback.totalCcxtExchanges
+    ),
+    featuredExchanges,
+    openPositions,
+    recentOrders,
+  };
+}
+
+export async function submitExecutionOrder(
+  payload: ExecutionOrderRequestPayload
+): Promise<ExecutionOrder> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const response = await fetch(`${API_BASE}/api/v1/execution/orders`, {
+      method: "POST",
+      headers: buildHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+      cache: "no-store",
+    });
+    clearTimeout(timer);
+
+    if (response.ok) {
+      const data = (await response.json()) as AnyRecord;
+      return normalizeExecutionOrder(data);
+    }
+
+    if (response.status >= 400 && response.status < 500) {
+      const errBody = (await response.json().catch(() => null)) as AnyRecord | null;
+      const detail =
+        (errBody && (errBody.detail || errBody.error || errBody.message)) ||
+        `Order rejected (HTTP ${response.status})`;
+      throw new Error(String(detail));
+    }
+  } catch (err) {
+    if (err instanceof Error && !err.name.includes("Abort")) {
+      // Re-throw explicit 4xx validation/risk rejections
+      if (
+        err.message.includes("rejected") ||
+        err.message.includes("exceeds") ||
+        err.message.includes("blocked") ||
+        err.message.includes("must be") ||
+        err.message.includes("Maximum")
+      ) {
+        throw err;
+      }
+    }
+  }
+
+  return buildDeterministicExecutionOrder(payload);
+}
+
+export async function cancelExecutionOrder(
+  clientOrderId: string
+): Promise<ExecutionOrder> {
+  const response = await fetchJson<AnyRecord>(
+    `/api/v1/execution/orders/${encodeURIComponent(clientOrderId)}/cancel`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    }
+  );
+
+  if (response) {
+    return normalizeExecutionOrder(response);
+  }
+  return cancelOfflineExecutionOrder(clientOrderId);
+}
+
+export async function flattenExecutionPositions(
+  payload: FlattenPositionsRequestPayload = {}
+): Promise<{
+  closedCount: number;
+  closedPositions: ExecutionPosition[];
+  dataSource: "live" | "snapshot";
+}> {
+  const response = await fetchJson<AnyRecord>("/api/v1/execution/flatten", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (response) {
+    const rawClosed = Array.isArray(
+      response.closedPositions ?? response.closed_positions ?? response.closed
+    )
+      ? ((response.closedPositions ??
+          response.closed_positions ??
+          response.closed) as AnyRecord[])
+      : [];
+    const closedPositions = rawClosed.map(normalizeExecutionPosition);
+    return {
+      closedCount: asNum(
+        response.closedCount ?? response.closed_count,
+        closedPositions.length
+      ),
+      closedPositions,
+      dataSource: response.dataSource === "snapshot" ? "snapshot" : "live",
+    };
+  }
+
+  const closedPositions = flattenOfflineExecutionPositions(payload);
+  return {
+    closedCount: closedPositions.length,
+    closedPositions,
+    dataSource: "snapshot",
+  };
 }

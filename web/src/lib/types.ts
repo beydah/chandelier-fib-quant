@@ -1,4 +1,9 @@
-export type ViewId = "scanner" | "inspector" | "backtest" | "telemetry";
+export type ViewId =
+  | "scanner"
+  | "inspector"
+  | "backtest"
+  | "telemetry"
+  | "execution";
 
 export type SymbolTicker = "BTCUSDT" | "ETHUSDT" | "SOLUSDT";
 
@@ -6,7 +11,7 @@ export type SignalDirection = "LONG" | "SHORT";
 
 export type ZigZagLabel = "HH" | "LH" | "LL" | "HL";
 
-export type StrategyVersion = "v1" | "v2";
+export type StrategyVersion = "v1" | "v2" | "v3";
 
 export type EvaluationSourceMode = "live" | "deterministic_fallback";
 
@@ -304,6 +309,7 @@ export interface StreamStatus {
   rateLimitHeadroomPct: number;
   confirmedBarsReceived: number;
   wsTriggeredScans: number;
+  warmedBarsTotal: number;
 }
 
 export interface PrometheusMetricRow {
@@ -336,4 +342,128 @@ export interface ControlPlaneSnapshot {
   settings: ScannerSettings;
   stream: StreamStatus;
   telemetry: TelemetrySnapshot;
+}
+
+export type ExecutionMarketType = "swap" | "spot";
+
+export type ExecutionMode = "paper" | "live";
+
+export type ExecutionOrderStatus = "NEW" | "OPEN" | "FILLED" | "CANCELED";
+
+export interface ExecutionExchangeProfile {
+  exchange: string;
+  displayName: string;
+  featured: boolean;
+  swapCcxtId: string | null;
+  spotCcxtId: string | null;
+  supportsSwap: boolean;
+  supportsSpot: boolean;
+  requiresPassword: boolean;
+  credentialsConfigured: boolean;
+  sandboxConfigured: boolean;
+  defaultQuote: string;
+}
+
+export interface ExecutionOrder {
+  clientOrderId: string;
+  exchangeOrderId: string | null;
+  exchange: string;
+  ccxtExchangeId: string;
+  marketType: ExecutionMarketType;
+  mode: ExecutionMode;
+  symbol: string;
+  ccxtSymbol: string;
+  direction: SignalDirection;
+  side: "buy" | "sell";
+  orderType: "market" | "limit";
+  status: ExecutionOrderStatus;
+  quantity: number;
+  entryPrice: number | null;
+  executedPrice: number | null;
+  notionalUsd: number | null;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  leverage: number | null;
+  slOrderId: string | null;
+  tpOrderId: string | null;
+  idempotentReplay: boolean;
+  message: string | null;
+  createdAt: string;
+}
+
+export interface ExecutionPosition {
+  positionKey: string;
+  exchange: string;
+  ccxtExchangeId: string;
+  marketType: ExecutionMarketType;
+  mode: ExecutionMode;
+  symbol: string;
+  ccxtSymbol: string;
+  direction: SignalDirection;
+  status: "OPEN" | "CLOSED";
+  quantity: number;
+  entryPrice: number;
+  notionalUsd: number;
+  unrealizedPnlUsd: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  leverage: number | null;
+  clientOrderId: string | null;
+  openedAt: string;
+}
+
+export interface ExecutionStatus {
+  dataSource: "live" | "snapshot";
+  executionMode: ExecutionMode;
+  liveTradingConfirmed: boolean;
+  defaultExchange: string;
+  defaultMarketType: ExecutionMarketType;
+  openPositionsCount: number;
+  dailyRealizedPnlUsd: number;
+  maxOpenPositions: number;
+  maxNotionalUsd: number;
+  maxRiskPerTradePct: number;
+  maxDailyLossUsd: number;
+  circuitBreakerTripped: boolean;
+  totalCcxtExchanges: number;
+  featuredExchanges: ExecutionExchangeProfile[];
+  openPositions: ExecutionPosition[];
+  recentOrders: ExecutionOrder[];
+}
+
+export interface ExecutionOrderRequestPayload {
+  symbol: string;
+  direction: SignalDirection;
+  exchange: string;
+  market_type: ExecutionMarketType;
+  order_type: "market" | "limit";
+  notional_usd?: number;
+  quantity?: number;
+  entry_price?: number;
+  stop_loss?: number;
+  take_profit?: number;
+  leverage?: number;
+  client_order_id?: string;
+  mode?: ExecutionMode;
+  reduce_only?: boolean;
+  reason?: string;
+}
+
+export interface FlattenPositionsRequestPayload {
+  exchange?: string;
+  market_type?: ExecutionMarketType;
+  symbol?: string;
+  mode?: ExecutionMode;
+  exit_price?: number;
+}
+
+export interface RoutedSignalDraft {
+  symbol: string;
+  direction: SignalDirection;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  rrRatio: number;
+  pattern: string;
+  period: string;
 }

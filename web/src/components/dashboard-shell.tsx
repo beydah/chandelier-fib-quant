@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip } from "@/components/ui/tooltip";
 import { BacktestView } from "@/components/views/backtest-view";
+import { ExecutionView } from "@/components/views/execution-view";
 import { InspectorView } from "@/components/views/inspector-view";
 import { ScannerView } from "@/components/views/scanner-view";
 import { TelemetryView } from "@/components/views/telemetry-view";
@@ -24,6 +25,7 @@ import {
 } from "@/lib/demo-data";
 import type {
   ControlPlaneSnapshot,
+  RoutedSignalDraft,
   ScannerSettings,
   SymbolTicker,
   ViewId,
@@ -38,6 +40,9 @@ export function DashboardShell() {
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
   const [isDark, setIsDark] = React.useState(true);
   const [pulseCount, setPulseCount] = React.useState(0);
+  const [sseMode, setSseMode] = React.useState<"live" | "snapshot">("snapshot");
+  const [routedSignal, setRoutedSignal] =
+    React.useState<RoutedSignalDraft | null>(null);
   const [snapshot, setSnapshot] = React.useState<ControlPlaneSnapshot>(
     INITIAL_CONTROL_PLANE_SNAPSHOT
   );
@@ -50,8 +55,57 @@ export function DashboardShell() {
     fetchControlPlaneSnapshot().then((next) => {
       if (active) {
         setSnapshot(next);
+        setSseMode(next.dataSource === "live" ? "live" : "snapshot");
       }
     });
+
+    let eventSource: EventSource | null = null;
+    if (typeof window !== "undefined" && typeof EventSource !== "undefined") {
+      eventSource = new EventSource("/api/v1/events/stream");
+
+      const handleSnapshotEvent = (event: MessageEvent) => {
+        if (!active || !event.data) return;
+        try {
+          const payload = JSON.parse(event.data) as {
+            dataSource?: "live" | "snapshot";
+            status?: Partial<ControlPlaneSnapshot["status"]>;
+            signals?: ControlPlaneSnapshot["signals"];
+            stream?: Partial<ControlPlaneSnapshot["stream"]>;
+            telemetry?: Partial<ControlPlaneSnapshot["telemetry"]>;
+          };
+          const incomingSource =
+            payload.dataSource === "live" ? "live" : "snapshot";
+          setSseMode(incomingSource);
+          setSnapshot((prev) => ({
+            ...prev,
+            dataSource: incomingSource,
+            status: payload.status
+              ? { ...prev.status, ...payload.status }
+              : prev.status,
+            signals:
+              Array.isArray(payload.signals) && payload.signals.length > 0
+                ? payload.signals
+                : prev.signals,
+            stream: payload.stream
+              ? { ...prev.stream, ...payload.stream }
+              : prev.stream,
+            telemetry: payload.telemetry
+              ? { ...prev.telemetry, ...payload.telemetry }
+              : prev.telemetry,
+          }));
+        } catch {
+          // Ignore malformed SSE frames
+        }
+      };
+
+      eventSource.addEventListener("snapshot", handleSnapshotEvent);
+      eventSource.onmessage = handleSnapshotEvent;
+      eventSource.onerror = () => {
+        if (active) {
+          setSseMode("snapshot");
+        }
+      };
+    }
 
     const onStorage = (e: StorageEvent) => {
       if (e.key === "bybit-scanner-theme") {
@@ -62,6 +116,9 @@ export function DashboardShell() {
     window.addEventListener("storage", onStorage);
     return () => {
       active = false;
+      if (eventSource) {
+        eventSource.close();
+      }
       window.removeEventListener("storage", onStorage);
     };
   }, []);
@@ -232,6 +289,14 @@ export function DashboardShell() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <Badge
+              variant={sseMode === "live" ? "long" : "outline"}
+              data-testid="sse-status-badge"
+              className="hidden sm:inline-flex font-mono"
+            >
+              {sseMode === "live" ? "SSE Live" : "SSE Snapshot"}
+            </Badge>
+
             <div
               role="group"
               aria-label="Switch active linear perpetual symbol"
@@ -395,6 +460,17 @@ export function DashboardShell() {
                 setSelectedSymbol(sym);
                 setActiveView("inspector");
               }}
+              onRouteSignal={(draft) => {
+                if (
+                  draft.symbol === "BTCUSDT" ||
+                  draft.symbol === "ETHUSDT" ||
+                  draft.symbol === "SOLUSDT"
+                ) {
+                  setSelectedSymbol(draft.symbol);
+                }
+                setRoutedSignal(draft);
+                setActiveView("execution");
+              }}
             />
           ) : null}
 
@@ -413,6 +489,13 @@ export function DashboardShell() {
               settings={snapshot.settings}
               telemetry={snapshot.telemetry}
               onSettingsUpdated={handleSettingsUpdated}
+            />
+          ) : null}
+
+          {activeView === "execution" ? (
+            <ExecutionView
+              routedSignal={routedSignal}
+              onClearRoutedSignal={() => setRoutedSignal(null)}
             />
           ) : null}
         </main>

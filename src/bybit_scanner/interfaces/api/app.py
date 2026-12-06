@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from bybit_scanner import __version__
 from bybit_scanner.core import config as core_config
 from bybit_scanner.core import database as db
 from bybit_scanner.core import telemetry
@@ -134,8 +135,11 @@ def create_app() -> FastAPI:
 
     fastapi_app = FastAPI(
         title="Bybit ZigZag-Fibonacci Scanner Bot",
-        version="0.3.0",
-        description="Event-driven WebSocket + REST Bybit futures scanner, FastAPI control plane, and MCP server.",
+        version=__version__,
+        description=(
+            "Event-driven WebSocket + REST Bybit futures scanner, multi-exchange "
+            "execution router, FastAPI SSE control plane, and MCP server."
+        ),
         lifespan=lifespan,
     )
 
@@ -147,7 +151,7 @@ def create_app() -> FastAPI:
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["X-API-Key", "Authorization", "Content-Type", "Accept"],
+        allow_headers=["X-API-Key", "Authorization", "Content-Type", "Accept", "Cache-Control", "Last-Event-ID"],
     )
 
     fastapi_app.include_router(routes.router)

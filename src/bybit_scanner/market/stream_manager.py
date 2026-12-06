@@ -9,12 +9,13 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import websockets
 
 from bybit_scanner.core import config as core_config
 from bybit_scanner.core import telemetry
+from bybit_scanner.core.events import get_event_bus
 from bybit_scanner.core.validators import resolve_bybit_interval, validate_symbol
 
 logger = logging.getLogger(__name__)
@@ -45,11 +46,17 @@ class BybitPublicStreamManager:
         testnet: Optional[bool] = None,
         heartbeat_interval: float = 20.0,
         reconnect_delay: float = 2.0,
+        warmup_enabled: bool = True,
+        warmup_bars: int = 250,
+        kline_fetcher: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.testnet = bool(core_config.get_settings().bybit_testnet) if testnet is None else bool(testnet)
         self.ws_url = _resolve_ws_url(base_ws_url, self.testnet)
         self.heartbeat_interval = max(0.02, float(heartbeat_interval))
         self.reconnect_delay = max(0.05, float(reconnect_delay))
+        self.warmup_enabled = bool(warmup_enabled)
+        self.warmup_bars = max(1, int(warmup_bars))
+        self.kline_fetcher = kline_fetcher
 
         self.topics: List[str] = self._dedupe_topics(topics or [])
         self.kline_buffers: Dict[Tuple[str, str], Deque[Dict[str, Any]]] = {}
@@ -58,6 +65,9 @@ class BybitPublicStreamManager:
         )
 
         self.confirmed_bars_received: int = 0
+        self.warmed_topics_count: int = 0
+        self.warmed_bars_total: int = 0
+        self._warmed_keys: set[Tuple[str, str]] = set()
         self.reconnects: int = 0
         self.pings_sent: int = 0
         self.messages_received: int = 0
@@ -89,10 +99,70 @@ class BybitPublicStreamManager:
     def connected(self) -> bool:
         return self._connected
 
+    async def warmup_kline_buffers(self, topics: Optional[Sequence[str]] = None) -> Dict[str, int]:
+        """Pre-seed rolling kline buffers via REST for kline.{interval}.{symbol} topics."""
+        target_topics = self._dedupe_topics(topics) if topics is not None else list(self.topics)
+        if not target_topics:
+            return {}
+
+        fetcher = self.kline_fetcher
+        if fetcher is None:
+            from bybit_scanner.market import bybit_client
+
+            fetcher = bybit_client.fetch_klines
+
+        warmed: Dict[str, int] = {}
+        for topic in target_topics:
+            parts = topic.split(".")
+            if len(parts) < 3 or parts[0] != "kline":
+                continue
+            try:
+                interval = resolve_bybit_interval(parts[1])
+                symbol = validate_symbol(".".join(parts[2:]))
+            except ValueError:
+                continue
+
+            if self.get_cached_klines(symbol, interval, min_bars=60) is not None:
+                continue
+
+            try:
+                klines = await asyncio.to_thread(fetcher, symbol, interval, self.warmup_bars)
+            except Exception as exc:
+                logger.warning("WebSocket kline warm-up fetch failed for %s: %s", topic, exc)
+                continue
+
+            if not isinstance(klines, dict) or not klines.get("closes"):
+                continue
+
+            try:
+                seeded = self.seed_kline_buffer(
+                    symbol,
+                    interval,
+                    klines,
+                    drop_last_unconfirmed=True,
+                )
+            except Exception as exc:
+                logger.warning("WebSocket kline warm-up seed failed for %s: %s", topic, exc)
+                continue
+
+            if seeded > 0:
+                telemetry.scanner_ws_warmup_bars_total.inc(seeded)
+                self._warmed_keys.add((symbol, interval))
+                self.warmed_topics_count = len(self._warmed_keys)
+                self.warmed_bars_total += seeded
+                warmed[topic] = seeded
+
+        return warmed
+
     async def start(self) -> None:
         """Start the background WebSocket connection loop idempotently."""
         if self._runner_task is not None and not self._runner_task.done():
             return
+        if self.warmup_enabled and self.topics:
+            try:
+                await self.warmup_kline_buffers()
+            except Exception as exc:
+                logger.warning("WebSocket startup warm-up failed: %s", exc)
         self._stop_event = asyncio.Event()
         self._state = "RECONNECTING"
         self._runner_task = asyncio.create_task(self._run_loop(), name="bybit-ws-manager")
@@ -133,6 +203,11 @@ class BybitPublicStreamManager:
         new_topics = [topic for topic in incoming if topic not in self.topics]
         if new_topics:
             self.topics.extend(new_topics)
+            if self.warmup_enabled:
+                try:
+                    await self.warmup_kline_buffers(new_topics)
+                except Exception as exc:
+                    logger.warning("WebSocket subscribe warm-up failed: %s", exc)
         if self._connected and self._ws is not None and new_topics:
             try:
                 await self._ws.send(json.dumps({"op": "subscribe", "args": new_topics}))
@@ -294,20 +369,23 @@ class BybitPublicStreamManager:
 
             if is_confirmed:
                 self.confirmed_bars_received += 1
-                self._enqueue_confirmed_event(
-                    {
-                        "symbol": symbol,
-                        "interval": interval,
-                        "topic": topic,
-                        "timestamp": start_ts,
-                        "open": open_px,
-                        "high": high_px,
-                        "low": low_px,
-                        "close": close_px,
-                        "volume": volume,
-                        "confirm": True,
-                    }
-                )
+                confirmed_event = {
+                    "symbol": symbol,
+                    "interval": interval,
+                    "topic": topic,
+                    "timestamp": start_ts,
+                    "open": open_px,
+                    "high": high_px,
+                    "low": low_px,
+                    "close": close_px,
+                    "volume": volume,
+                    "confirm": True,
+                }
+                self._enqueue_confirmed_event(confirmed_event)
+                try:
+                    get_event_bus().publish("ws_kline_closed", dict(confirmed_event))
+                except Exception:
+                    pass
 
     def _process_raw_message(self, raw_message: str) -> None:
         """Parse an incoming WebSocket frame and update metrics/buffers."""
@@ -449,6 +527,10 @@ class BybitPublicStreamManager:
             "reconnects24h": self.reconnects,
             "queue_depth": self.confirmed_kline_queue.qsize(),
             "buffered_streams": buffered_streams,
+            "warmup_enabled": self.warmup_enabled,
+            "warmup_bars": self.warmup_bars,
+            "warmed_topics_count": self.warmed_topics_count,
+            "warmed_bars_total": self.warmed_bars_total,
             "last_message_at": self.last_message_at,
             "last_error": self.last_error,
         }

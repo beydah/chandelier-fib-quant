@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+import asyncio
+from contextlib import closing, suppress
+import json
 import os
-from typing import Any, Dict, Optional
+from typing import Any, AsyncIterator, Dict, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 
 from bybit_scanner.core import config as core_config
 from bybit_scanner.core import database as db
 from bybit_scanner.core import telemetry
 from bybit_scanner.core.auth import is_valid_api_token
+from bybit_scanner.core.events import get_event_bus
 from bybit_scanner.core.validators import (
     interval_to_minutes,
     resolve_bybit_interval,
@@ -21,9 +25,19 @@ from bybit_scanner.core.validators import (
 from bybit_scanner.domain.schemas import (
     BacktestRequest,
     EvaluateSignalRequest,
+    FlattenPositionsRequest,
+    OrderExecutionRequest,
     SettingsUpdateRequest,
     StreamStartRequest,
     WalkForwardRequest,
+)
+from bybit_scanner.execution import (
+    RiskViolationError,
+    get_execution_router,
+    list_featured_profiles,
+    list_supported_ccxt_exchanges,
+    normalize_compact_symbol,
+    resolve_exchange_profile,
 )
 from bybit_scanner.integrations import gemini_evaluator
 from bybit_scanner.market import bybit_client, scanner_service
@@ -43,6 +57,27 @@ def verify_api_key(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing API key.",
         )
+
+
+def verify_sse_api_key(
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    api_key: Optional[str] = Query(default=None),
+) -> None:
+    """Enforce constant-time API key auth with query-param fallback for browser EventSource."""
+    effective_key = x_api_key if (x_api_key and x_api_key.strip()) else api_key
+    if not is_valid_api_token(x_api_key=effective_key, authorization=authorization):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key.",
+        )
+
+
+def _normalize_compact_symbol_or_422(symbol: str) -> str:
+    try:
+        return normalize_compact_symbol(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _validate_symbol_or_422(symbol: str) -> str:
@@ -198,10 +233,10 @@ def api_scan_symbol(
     if htf_period is not None:
         _resolve_interval_or_422(htf_period)
 
-    if strategy_version is not None and strategy_version.lower() not in ("v1", "v2"):
+    if strategy_version is not None and strategy_version.lower() not in ("v1", "v2", "v3"):
         raise HTTPException(
             status_code=422,
-            detail="strategy_version must be 'v1' or 'v2'.",
+            detail="strategy_version must be 'v1', 'v2', or 'v3'.",
         )
 
     signals = scanner_service.scan_single_symbol(
@@ -312,23 +347,44 @@ def api_run_backtest(body: BacktestRequest) -> Dict[str, Any]:
     if mtf_enabled and source == "bybit_rest" and resolved_htf is not None:
         htf_candles = bybit_client.fetch_klines(clean_symbol, resolved_htf, limit=300)
 
-    summary = backtester.run_zigzag_fib_backtest(
-        candles=candles,
-        zigzag_period=body.zigzag_period,
-        initial_capital=body.initial_capital,
-        position_size_pct=body.position_size_pct,
-        fee_bps=body.fee_bps,
-        slippage_bps=body.slippage_bps,
-        allow_long=body.allow_long,
-        allow_short=body.allow_short,
-        max_bars_in_trade=body.max_bars_in_trade,
-        strategy_version=body.strategy_version,
-        mtf_enabled=mtf_enabled,
-        htf_candles=htf_candles,
-        ltf_interval_ms=ltf_ms,
-        htf_interval_ms=htf_ms,
-        trailing_stop=body.trailing_stop_enabled,
-    )
+    macro_candles: Optional[Any] = None
+    if body.strategy_version == "v3" and body.macro_regime_enabled is not False and source == "bybit_rest":
+        macro_candles = bybit_client.fetch_klines(clean_symbol, "240", limit=300)
+
+    bt_kwargs: Dict[str, Any] = {
+        "candles": candles,
+        "zigzag_period": body.zigzag_period,
+        "initial_capital": body.initial_capital,
+        "position_size_pct": body.position_size_pct,
+        "fee_bps": body.fee_bps,
+        "slippage_bps": body.slippage_bps,
+        "allow_long": body.allow_long,
+        "allow_short": body.allow_short,
+        "max_bars_in_trade": body.max_bars_in_trade,
+        "strategy_version": body.strategy_version,
+        "mtf_enabled": mtf_enabled,
+        "htf_candles": htf_candles,
+        "ltf_interval_ms": ltf_ms,
+        "htf_interval_ms": htf_ms,
+        "trailing_stop": body.trailing_stop_enabled,
+        "macro_candles": macro_candles,
+    }
+    if body.breakeven_r is not None:
+        bt_kwargs["breakeven_r"] = body.breakeven_r
+    if body.chandelier_atr_mult is not None:
+        bt_kwargs["chandelier_atr_mult"] = body.chandelier_atr_mult
+    if body.delayed_entry is not None:
+        bt_kwargs["delayed_entry"] = body.delayed_entry
+    if body.trailing_entry_offset_pct is not None:
+        bt_kwargs["trailing_entry_offset_pct"] = body.trailing_entry_offset_pct
+    if body.entry_delay_bars is not None:
+        bt_kwargs["entry_delay_bars"] = body.entry_delay_bars
+    if body.macro_regime_enabled is not None:
+        bt_kwargs["macro_regime_enabled"] = body.macro_regime_enabled
+    if body.adx_min is not None:
+        bt_kwargs["adx_min"] = body.adx_min
+
+    summary = backtester.run_zigzag_fib_backtest(**bt_kwargs)
     return {
         "symbol": clean_symbol,
         "period": resolved_period,
@@ -362,27 +418,48 @@ def api_run_walk_forward(body: WalkForwardRequest) -> Dict[str, Any]:
     if mtf_enabled and source == "bybit_rest" and resolved_htf is not None:
         htf_candles = bybit_client.fetch_klines(clean_symbol, resolved_htf, limit=300)
 
+    macro_candles: Optional[Any] = None
+    if body.strategy_version == "v3" and body.macro_regime_enabled is not False and source == "bybit_rest":
+        macro_candles = bybit_client.fetch_klines(clean_symbol, "240", limit=300)
+
     candidates = tuple(body.zigzag_candidates) if body.zigzag_candidates else (5, 8, 10, 13, 17, 21)
     n_bars = len(candles) if isinstance(candles, list) else len(candles.get("closes", []))
     n_splits = max(2, min(6, max(1, (n_bars - body.train_bars) // max(15, body.test_bars))))
     in_sample_ratio = max(0.5, min(0.85, body.train_bars / max(1, body.train_bars + body.test_bars)))
 
-    suite = walk_forward.run_walk_forward_suite(
-        candles=candles,
-        zigzag_periods=candidates,
-        n_splits=n_splits,
-        in_sample_ratio=in_sample_ratio,
-        strategy_version=body.strategy_version,
-        mtf_enabled=mtf_enabled,
-        htf_candles=htf_candles,
-        ltf_interval_ms=ltf_ms,
-        htf_interval_ms=htf_ms,
-        initial_capital=body.initial_capital,
-        position_size_pct=body.position_size_pct,
-        fee_bps=body.fee_bps,
-        slippage_bps=body.slippage_bps,
-        trailing_stop=body.trailing_stop_enabled,
-    )
+    wf_kwargs: Dict[str, Any] = {
+        "candles": candles,
+        "zigzag_periods": candidates,
+        "n_splits": n_splits,
+        "in_sample_ratio": in_sample_ratio,
+        "strategy_version": body.strategy_version,
+        "mtf_enabled": mtf_enabled,
+        "htf_candles": htf_candles,
+        "ltf_interval_ms": ltf_ms,
+        "htf_interval_ms": htf_ms,
+        "initial_capital": body.initial_capital,
+        "position_size_pct": body.position_size_pct,
+        "fee_bps": body.fee_bps,
+        "slippage_bps": body.slippage_bps,
+        "trailing_stop": body.trailing_stop_enabled,
+        "macro_candles": macro_candles,
+    }
+    if body.breakeven_r is not None:
+        wf_kwargs["breakeven_r"] = body.breakeven_r
+    if body.chandelier_atr_mult is not None:
+        wf_kwargs["chandelier_atr_mult"] = body.chandelier_atr_mult
+    if body.delayed_entry is not None:
+        wf_kwargs["delayed_entry"] = body.delayed_entry
+    if body.trailing_entry_offset_pct is not None:
+        wf_kwargs["trailing_entry_offset_pct"] = body.trailing_entry_offset_pct
+    if body.entry_delay_bars is not None:
+        wf_kwargs["entry_delay_bars"] = body.entry_delay_bars
+    if body.macro_regime_enabled is not None:
+        wf_kwargs["macro_regime_enabled"] = body.macro_regime_enabled
+    if body.adx_min is not None:
+        wf_kwargs["adx_min"] = body.adx_min
+
+    suite = walk_forward.run_walk_forward_suite(**wf_kwargs)
     return {
         "symbol": clean_symbol,
         "period": resolved_period,
@@ -416,3 +493,317 @@ async def api_streams_stop() -> Dict[str, Any]:
     manager = get_stream_manager()
     await manager.stop()
     return {"status": "stopped", **manager.get_status()}
+
+
+# ----- Live SSE Event Stream -----------------------------------------
+
+
+@router.get("/api/v1/events/stream", dependencies=[Depends(verify_sse_api_key)], tags=["events"])
+async def api_events_stream(
+    request: Request,
+    max_events: Optional[int] = Query(default=None, ge=1, le=10000),
+) -> StreamingResponse:
+    """Stream live EventBus notifications over Server-Sent Events (SSE)."""
+    bus = get_event_bus()
+
+    async def _event_generator() -> AsyncIterator[str]:
+        queue = bus.subscribe()
+        telemetry.scanner_sse_clients_active.inc()
+        emitted = 0
+        try:
+            snapshot_payload = {
+                "scanner": scanner_service.get_scanner_status(),
+                "streams": get_stream_manager().get_status(),
+                "recent_events": bus.recent_events(limit=25),
+            }
+            yield f"event: snapshot\ndata: {json.dumps(snapshot_payload, default=str)}\n\n"
+            emitted += 1
+            if max_events is not None and emitted >= max_events:
+                return
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    yield ": ping\n\n"
+                    continue
+
+                evt_name = str(event.get("event") or event.get("type") or "message")
+                yield f"event: {evt_name}\ndata: {json.dumps(event, default=str)}\n\n"
+                emitted += 1
+                if max_events is not None and emitted >= max_events:
+                    break
+        except asyncio.CancelledError:
+            return
+        finally:
+            bus.unsubscribe(queue)
+            with suppress(Exception):
+                telemetry.scanner_sse_clients_active.dec()
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# ----- Multi-Exchange Execution Control Plane ------------------------
+
+
+@router.get("/api/v1/execution/exchanges", dependencies=[Depends(verify_api_key)], tags=["execution"])
+def api_execution_exchanges() -> Dict[str, Any]:
+    """List featured exchange profiles and all CCXT-supported exchange IDs."""
+    featured = [profile.model_dump() for profile in list_featured_profiles()]
+    supported = list_supported_ccxt_exchanges()
+    return {
+        "featured_count": len(featured),
+        "supported_ccxt_count": len(supported),
+        "featured_exchanges": featured,
+        "supported_exchanges": supported,
+    }
+
+
+@router.get("/api/v1/execution/status", dependencies=[Depends(verify_api_key)], tags=["execution"])
+def api_execution_status() -> Dict[str, Any]:
+    """Return execution mode, risk thresholds, circuit breaker state, and ledger summary."""
+    return get_execution_router().get_status().model_dump()
+
+
+@router.get("/api/v1/execution/orders", dependencies=[Depends(verify_api_key)], tags=["execution"])
+def api_execution_orders(
+    limit: int = Query(default=50, ge=1, le=1000),
+    exchange: Optional[str] = Query(default=None),
+    symbol: Optional[str] = Query(default=None),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    mode: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    """Query persisted multi-exchange execution orders ordered newest first."""
+    clean_symbol = _normalize_compact_symbol_or_422(symbol) if symbol is not None else None
+    clean_exchange: Optional[str] = None
+    if exchange is not None:
+        try:
+            clean_exchange = resolve_exchange_profile(exchange).exchange
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    clean_mode: Optional[str] = None
+    if mode is not None:
+        clean_mode = mode.strip().lower()
+        if clean_mode not in ("paper", "live"):
+            raise HTTPException(status_code=422, detail="mode must be 'paper' or 'live'.")
+
+    orders = db.list_execution_orders(
+        limit=limit,
+        exchange=clean_exchange,
+        symbol=clean_symbol,
+        status=status_filter,
+        mode=clean_mode,
+    )
+    return {"count": len(orders), "orders": orders}
+
+
+@router.get("/api/v1/execution/positions", dependencies=[Depends(verify_api_key)], tags=["execution"])
+def api_execution_positions(
+    status_filter: Optional[str] = Query(default="OPEN", alias="status"),
+    exchange: Optional[str] = Query(default=None),
+    market_type: Optional[str] = Query(default=None),
+    mode: Optional[str] = Query(default=None),
+    symbol: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> Dict[str, Any]:
+    """List persisted paper/live execution positions with optional filters."""
+    clean_symbol = _normalize_compact_symbol_or_422(symbol) if symbol is not None else None
+    clean_exchange: Optional[str] = None
+    if exchange is not None:
+        try:
+            clean_exchange = resolve_exchange_profile(exchange).exchange
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    clean_market: Optional[str] = None
+    if market_type is not None:
+        clean_market = market_type.strip().lower()
+        if clean_market not in ("swap", "spot"):
+            raise HTTPException(status_code=422, detail="market_type must be 'swap' or 'spot'.")
+
+    clean_mode: Optional[str] = None
+    if mode is not None:
+        clean_mode = mode.strip().lower()
+        if clean_mode not in ("paper", "live"):
+            raise HTTPException(status_code=422, detail="mode must be 'paper' or 'live'.")
+
+    effective_status: Optional[str] = None
+    if status_filter is not None:
+        norm_status = status_filter.strip().upper()
+        if norm_status and norm_status != "ALL":
+            if norm_status not in ("OPEN", "CLOSED"):
+                raise HTTPException(status_code=422, detail="status must be 'OPEN', 'CLOSED', or 'ALL'.")
+            effective_status = norm_status
+
+    positions = db.list_execution_positions(
+        status=effective_status,
+        exchange=clean_exchange,
+        market_type=clean_market,
+        mode=clean_mode,
+        symbol=clean_symbol,
+        limit=limit,
+    )
+    return {"count": len(positions), "positions": positions}
+
+
+@router.post("/api/v1/execution/orders", dependencies=[Depends(verify_api_key)], tags=["execution"])
+async def api_execute_order(body: OrderExecutionRequest) -> Dict[str, Any]:
+    """Validate risk guardrails and route an order in paper or live mode."""
+    router_instance = get_execution_router()
+    try:
+        result = await router_instance.execute_order(body)
+    except (RiskViolationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    payload = result.model_dump()
+    telemetry.scanner_orders_routed_total.labels(
+        exchange=result.exchange,
+        mode=result.mode,
+        status=result.status,
+    ).inc()
+    with suppress(Exception):
+        get_event_bus().publish("order_updated", payload)
+    return payload
+
+
+@router.post(
+    "/api/v1/execution/orders/{client_order_id}/cancel",
+    dependencies=[Depends(verify_api_key)],
+    tags=["execution"],
+)
+async def api_cancel_execution_order(client_order_id: str) -> Dict[str, Any]:
+    """Cancel an open execution order by its client_order_id."""
+    existing = db.get_order_by_client_id(client_order_id)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order {client_order_id!r} not found.",
+        )
+
+    current_status = str(existing.get("status") or "").strip().lower()
+    if current_status in ("canceled", "cancelled"):
+        return {
+            "status": "canceled",
+            "canceled": True,
+            "already_canceled": True,
+            "order": existing,
+        }
+    if current_status in ("filled", "closed"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot cancel order {client_order_id!r} in status {current_status!r}.",
+        )
+
+    if existing.get("mode") == "live" and existing.get("exchange_order_id"):
+        exec_router = get_execution_router()
+        try:
+            profile = resolve_exchange_profile(str(existing["exchange"]))
+            ccxt_exchange_id = profile.ccxt_id_for(str(existing["market_type"]))
+            creds = exec_router._risk_guard.validate_live_gate(
+                exchange=profile.exchange,
+                ccxt_exchange_id=ccxt_exchange_id,
+                mode="live",
+            )
+        except (RiskViolationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        client: Any = None
+        try:
+            client = await exec_router._build_client(
+                ccxt_exchange_id=ccxt_exchange_id,
+                market_type=str(existing["market_type"]),
+                profile=profile,
+                credentials=creds,
+            )
+            if hasattr(client, "cancel_order"):
+                await client.cancel_order(
+                    str(existing["exchange_order_id"]),
+                    existing.get("ccxt_symbol"),
+                )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to cancel live order on exchange: {exc}",
+            ) from exc
+        finally:
+            await exec_router._close_client(client)
+
+    updated = db.save_or_update_order(
+        client_order_id=existing["client_order_id"],
+        exchange_order_id=existing.get("exchange_order_id"),
+        exchange=str(existing["exchange"]),
+        ccxt_exchange_id=existing.get("ccxt_exchange_id"),
+        market_type=str(existing["market_type"]),
+        mode=str(existing["mode"]),
+        symbol=str(existing["symbol"]),
+        ccxt_symbol=existing.get("ccxt_symbol"),
+        direction=str(existing["direction"]),
+        side=str(existing["side"]),
+        order_type=str(existing["order_type"]),
+        status="canceled",
+        quantity=float(existing["quantity"]),
+        entry_price=existing.get("entry_price"),
+        executed_price=existing.get("executed_price"),
+        notional_usd=existing.get("notional_usd"),
+        stop_loss=existing.get("stop_loss"),
+        take_profit=existing.get("take_profit"),
+        leverage=existing.get("leverage"),
+        sl_order_id=existing.get("sl_order_id"),
+        tp_order_id=existing.get("tp_order_id"),
+        realized_pnl_usd=existing.get("realized_pnl_usd", 0.0),
+        reason=existing.get("reason"),
+    )
+    telemetry.scanner_orders_routed_total.labels(
+        exchange=updated["exchange"],
+        mode=updated["mode"],
+        status="canceled",
+    ).inc()
+    with suppress(Exception):
+        get_event_bus().publish("order_updated", updated)
+    return {
+        "status": "canceled",
+        "canceled": True,
+        "already_canceled": False,
+        "order": updated,
+    }
+
+
+@router.post(
+    "/api/v1/execution/positions/flatten",
+    dependencies=[Depends(verify_api_key)],
+    tags=["execution"],
+)
+async def api_flatten_execution_positions(
+    body: Optional[FlattenPositionsRequest] = None,
+) -> Dict[str, Any]:
+    """Close all matching open execution positions in paper or live mode."""
+    try:
+        closed = await get_execution_router().flatten_positions(body)
+    except (RiskViolationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    for pos in closed:
+        telemetry.scanner_orders_routed_total.labels(
+            exchange=str(pos.get("exchange") or "unknown"),
+            mode=str(pos.get("mode") or "paper"),
+            status="filled",
+        ).inc()
+
+    payload = {"closed_count": len(closed), "closed_positions": closed}
+    if closed:
+        with suppress(Exception):
+            get_event_bus().publish("order_updated", {"action": "flatten", **payload})
+    return payload

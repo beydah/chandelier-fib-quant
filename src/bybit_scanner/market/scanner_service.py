@@ -6,28 +6,37 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import logging
+import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Coroutine, Dict, List, Optional, Tuple, TypeVar
 
 from bybit_scanner.core import config as core_config
 from bybit_scanner.core import database as db
 from bybit_scanner.core import logging_utils
 from bybit_scanner.core import telemetry
+from bybit_scanner.core.events import get_event_bus
 from bybit_scanner.core.validators import interval_to_minutes, resolve_bybit_interval, validate_symbol
+from bybit_scanner.domain.schemas import OrderExecutionRequest
+from bybit_scanner.execution import get_execution_router
 from bybit_scanner.integrations import telegram_notifier
 from bybit_scanner.market import bybit_client
 from bybit_scanner.market.stream_manager import BybitPublicStreamManager, get_stream_manager
 from bybit_scanner.strategy.mtf_confluence import compute_htf_bias, passes_mtf_filter
+from bybit_scanner.strategy.regime import compute_macro_4h_regime, passes_regime_gate
 from bybit_scanner.strategy.zigzag_fib import evaluate_signals, normalize_candles
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 _cooldown_lock = threading.Lock()
 _signal_cooldowns: Dict[Tuple[str, str, str], float] = {}
 
 _htf_cache_lock = threading.Lock()
 _htf_bias_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+
+_macro_cache_lock = threading.Lock()
+_macro_regime_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 _scanner_lock = threading.Lock()
 _scanner_stop_event = threading.Event()
@@ -48,16 +57,80 @@ _scanner_status: Dict[str, Any] = {
 
 
 def clear_signal_cooldowns() -> None:
-    """Reset in-memory signal cooldowns and HTF bias caches."""
+    """Reset in-memory signal cooldowns, HTF bias, and macro regime caches."""
     with _cooldown_lock:
         _signal_cooldowns.clear()
     with _htf_cache_lock:
         _htf_bias_cache.clear()
+    with _macro_cache_lock:
+        _macro_regime_cache.clear()
 
 
 def _invalidate_htf_bias(symbol: str, interval: str) -> None:
     with _htf_cache_lock:
         _htf_bias_cache.pop((symbol, interval), None)
+    if interval == "240":
+        with _macro_cache_lock:
+            _macro_regime_cache.pop(symbol, None)
+
+
+def _run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
+    """Execute an async coroutine safely from synchronous scanner threads."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result(timeout=30)
+
+
+def _publish_scanner_status() -> None:
+    """Emit the current scanner status snapshot on the global EventBus."""
+    try:
+        snapshot = get_scanner_status()
+        get_event_bus().publish("scanner_status", snapshot)
+    except Exception:
+        pass
+
+
+def _get_or_compute_macro_regime(
+    symbol: str,
+    stream_manager: Optional[BybitPublicStreamManager] = None,
+) -> Dict[str, Any]:
+    """Return cached or freshly computed 4H (240) macro trend regime."""
+    now_mono = time.monotonic()
+    ttl_seconds = 600.0
+
+    with _macro_cache_lock:
+        cached = _macro_regime_cache.get(symbol)
+        if cached is not None and (now_mono - cached[0]) < ttl_seconds:
+            return dict(cached[1])
+
+    mgr = stream_manager or get_stream_manager()
+    macro_klines = mgr.get_cached_klines(symbol, "240", min_bars=50)
+    from_ws = macro_klines is not None
+
+    if macro_klines is None:
+        try:
+            macro_klines = bybit_client.fetch_klines(symbol, "240", limit=250)
+        except Exception as exc:
+            logger.warning("Failed to fetch 4H macro klines for %s: %s", symbol, exc)
+            macro_klines = None
+
+    if not macro_klines:
+        regime_result = compute_macro_4h_regime([], [], [])
+    else:
+        _, m_highs, m_lows, m_closes, _, _ = normalize_candles(macro_klines)
+        if not from_ws and len(m_closes) > 50:
+            m_highs = m_highs[:-1]
+            m_lows = m_lows[:-1]
+            m_closes = m_closes[:-1]
+        regime_result = compute_macro_4h_regime(m_closes, m_highs, m_lows)
+
+    with _macro_cache_lock:
+        _macro_regime_cache[symbol] = (now_mono, dict(regime_result))
+    return regime_result
 
 
 def _get_or_compute_htf_bias(
@@ -135,6 +208,59 @@ def _format_signal_notification(signal_record: Dict[str, Any]) -> str:
     )
 
 
+def _auto_execute_signal(
+    signal_record: Dict[str, Any],
+    scanner_cfg: Dict[str, Any],
+    runtime_cfg: Any,
+) -> Optional[Dict[str, Any]]:
+    """Route an emitted signal to the multi-exchange execution router in paper mode by default."""
+    exchange = str(scanner_cfg.get("default_exchange") or runtime_cfg.default_exchange or "bybit").strip().lower()
+    market_type = str(
+        scanner_cfg.get("default_market_type") or runtime_cfg.default_market_type or "swap"
+    ).strip().lower()
+    if market_type not in ("swap", "spot"):
+        market_type = "swap"
+
+    mode = (os.getenv("EXECUTION_MODE") or runtime_cfg.execution_mode or "paper").strip().lower()
+    if mode not in ("paper", "live"):
+        mode = "paper"
+
+    req = OrderExecutionRequest(
+        symbol=signal_record["symbol"],
+        direction=signal_record["direction"],
+        exchange=exchange,
+        market_type=market_type,  # type: ignore[arg-type]
+        order_type="market",
+        entry_price=signal_record["price"],
+        stop_loss=signal_record["stop_loss"],
+        take_profit=signal_record["take_profit"],
+        mode=mode,  # type: ignore[arg-type]
+        reason=f"auto_signal:{signal_record['period']}:{signal_record.get('pattern') or '-'}",
+    )
+    try:
+        router = get_execution_router()
+        result = _run_coro_sync(router.execute_order(req))
+        order_payload = result.model_dump()
+        telemetry.scanner_orders_routed_total.labels(
+            exchange=result.exchange,
+            mode=result.mode,
+            status=result.status,
+        ).inc()
+        try:
+            get_event_bus().publish("order_updated", order_payload)
+        except Exception:
+            pass
+        return order_payload
+    except Exception as exc:
+        telemetry.scanner_orders_routed_total.labels(
+            exchange=exchange,
+            mode=mode,
+            status="error",
+        ).inc()
+        logging_utils.add_log("warning", "AutoExecuteSignalFailed", str(exc))
+        return None
+
+
 def scan_single_symbol(
     symbol: str,
     period: str,
@@ -148,6 +274,8 @@ def scan_single_symbol(
     save_to_db: bool = True,
     cooldown_seconds: Optional[int] = None,
     trigger_source: str = "rest",
+    macro_regime_enabled: Optional[bool] = None,
+    auto_execute: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Scan one symbol on a single timeframe using cached WS bars or a single REST kline call."""
     clean_symbol = validate_symbol(symbol)
@@ -158,12 +286,20 @@ def scan_single_symbol(
 
     eff_zigzag = int(zigzag_period if zigzag_period is not None else scanner_cfg.get("zigzag_period", 10))
     eff_version = str(
-        strategy_version if strategy_version is not None else scanner_cfg.get("strategy_version", "v2")
-    )
+        strategy_version if strategy_version is not None else scanner_cfg.get("strategy_version", "v3")
+    ).lower().strip()
     eff_mtf = bool(mtf_enabled if mtf_enabled is not None else scanner_cfg.get("mtf_enabled", True))
     eff_htf_raw = htf_period if htf_period is not None else str(scanner_cfg.get("period_2", "1h"))
     eff_cooldown = int(
         cooldown_seconds if cooldown_seconds is not None else runtime_cfg.signal_cooldown_seconds
+    )
+    eff_macro_regime = (
+        bool(macro_regime_enabled) if macro_regime_enabled is not None else (eff_version == "v3")
+    )
+    eff_auto_execute = (
+        bool(auto_execute)
+        if auto_execute is not None
+        else bool(scanner_cfg.get("auto_execute_signals", False))
     )
 
     mgr = get_stream_manager()
@@ -207,6 +343,18 @@ def scan_single_symbol(
             if not passes_mtf_filter(direction, str(htf_bias_info.get("bias", "NEUTRAL"))):
                 return []
 
+    macro_regime_info: Optional[Dict[str, Any]] = None
+    if eff_macro_regime and eff_version == "v3":
+        if resolved_period == "240":
+            macro_regime_info = compute_macro_4h_regime(closes, highs, lows)
+        else:
+            macro_regime_info = _get_or_compute_macro_regime(
+                symbol=clean_symbol,
+                stream_manager=mgr,
+            )
+        if not passes_regime_gate(direction, macro_regime_info):
+            return []
+
     if not _check_and_mark_cooldown(clean_symbol, resolved_period, direction, eff_cooldown):
         return []
 
@@ -225,9 +373,13 @@ def scan_single_symbol(
         "risk_reward": float(evaluation.get("risk_reward") or 0.0),
         "strategy_version": str(evaluation.get("version") or eff_version),
         "htf_bias": htf_bias_info.get("bias") if htf_bias_info else None,
+        "macro_regime": macro_regime_info.get("regime") if macro_regime_info else None,
         "trigger_source": trigger_source,
         "created_at": now_iso,
     }
+    for extra_key in ("adx14", "atr_pct", "delayed_entry_trigger", "trailing_entry_offset_pct"):
+        if extra_key in evaluation:
+            signal_record[extra_key] = evaluation[extra_key]
 
     telemetry.scanner_signals_found_total.labels(direction=direction, period=resolved_period).inc()
 
@@ -248,6 +400,11 @@ def scan_single_symbol(
         )
         signal_record["id"] = signal_id
 
+    if eff_auto_execute:
+        exec_result = _auto_execute_signal(signal_record, scanner_cfg, runtime_cfg)
+        if exec_result is not None:
+            signal_record["execution"] = exec_result
+
     if notify:
         try:
             telegram_notifier.notify_active_subscribers(_format_signal_notification(signal_record))
@@ -257,6 +414,11 @@ def scan_single_symbol(
     with _scanner_lock:
         _scanner_status["found_signals"] = int(_scanner_status.get("found_signals", 0)) + 1
         _scanner_status["last_signal_time"] = now_iso
+
+    try:
+        get_event_bus().publish("signal_emitted", dict(signal_record))
+    except Exception:
+        pass
 
     return [signal_record]
 
@@ -394,6 +556,9 @@ async def _hybrid_scanner_loop() -> None:
                 topics = [f"kline.{resolved_p1}.{item['symbol']}" for item in ws_symbols]
                 if mtf_enabled and resolved_p2 != resolved_p1:
                     topics.extend(f"kline.{resolved_p2}.{item['symbol']}" for item in ws_symbols)
+                eff_version = str(scanner_cfg.get("strategy_version", "v3")).lower().strip()
+                if eff_version == "v3" and "240" not in (resolved_p1, resolved_p2):
+                    topics.extend(f"kline.240.{item['symbol']}" for item in ws_symbols)
 
                 await mgr.subscribe(topics)
                 if not mgr.connected:
@@ -412,10 +577,12 @@ async def _hybrid_scanner_loop() -> None:
                     _scanner_status["status"] = "running"
                     _scanner_status["mode"] = "websocket"
                     _scanner_status["last_scan_at"] = datetime.now(timezone.utc).isoformat()
+                _publish_scanner_status()
             else:
                 with _scanner_lock:
                     _scanner_status["status"] = "running"
                     _scanner_status["mode"] = "rest_fallback" if ws_enabled else "rest"
+                _publish_scanner_status()
                 if symbols:
                     await asyncio.to_thread(
                         _run_rest_sweep,
@@ -427,6 +594,7 @@ async def _hybrid_scanner_loop() -> None:
             with _scanner_lock:
                 if not _scanner_stop_event.is_set():
                     _scanner_status["status"] = "waiting"
+            _publish_scanner_status()
 
             deadline = time.monotonic() + wait_time
             while not _scanner_stop_event.is_set() and time.monotonic() < deadline:
@@ -450,6 +618,7 @@ async def _hybrid_scanner_loop() -> None:
             _scanner_status["status"] = "stopped"
             _scanner_status["mode"] = "stopped"
             _scanner_status["ws_connected"] = False
+        _publish_scanner_status()
 
 
 def _scanner_thread_entry() -> None:
@@ -478,7 +647,8 @@ def start_scanner() -> Dict[str, Any]:
             daemon=True,
         )
         _scanner_thread.start()
-        return {"status": "success", "message": "Scanner started."}
+    _publish_scanner_status()
+    return {"status": "success", "message": "Scanner started."}
 
 
 def stop_scanner() -> Dict[str, Any]:
@@ -497,6 +667,7 @@ def stop_scanner() -> Dict[str, Any]:
         _scanner_status["mode"] = "stopped"
         _scanner_status["ws_connected"] = False
 
+    _publish_scanner_status()
     return {"status": "success", "message": "Scanner stopped."}
 
 

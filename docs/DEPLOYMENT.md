@@ -1,6 +1,6 @@
 # Deployment & Operations Guide
 
-This guide covers local `.venv` execution across all five `python -m bybit_scanner` CLI modes, environment configuration, Docker & Dokploy container deployment, the Prometheus + Grafana observability profile, and GitHub Actions CI/CD.
+This guide covers local `.venv` execution across all five `python -m bybit_scanner` CLI modes, environment configuration (including multi-exchange execution and RiskGuard variables), Docker & Dokploy container deployment, the 13-metric Prometheus + Grafana observability profile, and GitHub Actions CI/CD.
 
 ---
 
@@ -25,10 +25,10 @@ cp .env.example .env
 
 | Command | Mode | Description |
 | :------ | :--- | :---------- |
-| `python -m bybit_scanner --mode api --host 0.0.0.0 --port 8000` | **API (Default)** | Starts FastAPI `/api/v1/*`, `/health/*`, `/metrics`, and `/mcp` via Uvicorn. |
-| `python -m bybit_scanner --mode mcp` | **MCP (`stdio`)** | Starts the 13-tool `bybit-scanner-bot` MCP server over standard I/O for IDE/agent clients. |
-| `python -m bybit_scanner --mode worker` | **Worker** | Runs the hybrid WebSocket (`confirm=true`) + REST background scanner loop and lazy Telegram notifier. |
-| `python -m bybit_scanner --mode backtest --symbol BTCUSDT --use-synthetic --json` | **Backtest** | Runs a causal non-repainting v1/v2 backtest (`--strategy-version v2`, `--period 15m`, `--htf-period 1h`). |
+| `python -m bybit_scanner --mode api --host 0.0.0.0 --port 8000` | **API (Default)** | Starts FastAPI (23 `/api/v1/*` routes + SSE), `/health/*`, `/metrics`, and `/mcp` via Uvicorn. |
+| `python -m bybit_scanner --mode mcp` | **MCP (`stdio`)** | Starts the 17-tool `bybit-scanner-bot` MCP server over standard I/O for IDE/agent clients. |
+| `python -m bybit_scanner --mode worker` | **Worker** | Runs the hybrid WebSocket (`warmup_kline_buffers` + `confirm=true`) + REST background scanner loop and lazy Telegram notifier. |
+| `python -m bybit_scanner --mode backtest --symbol BTCUSDT --use-synthetic --json` | **Backtest** | Runs a causal non-repainting `v1`/`v2`/`v3` backtest (`--strategy-version v3`, `--period 15m`, `--htf-period 1h`). |
 | `python -m bybit_scanner --mode walk-forward --symbol BTCUSDT --use-synthetic --json` | **Walk-Forward** | Runs the 2D `zigzag_period x fee_bps` sensitivity matrix + rolling chronological OOS walk-forward suite. |
 
 > If running without `pip install -e .`, prefix commands with `PYTHONPATH=src` (PowerShell: `$env:PYTHONPATH="src"`).
@@ -37,33 +37,39 @@ cp .env.example .env
 ```bash
 npm --prefix web install
 npm --prefix web run dev
-# Serves at http://127.0.0.1:3219 and proxies /api/v1/* to FASTAPI_BASE_URL (default http://127.0.0.1:8000)
+# Serves at http://127.0.0.1:3219 and proxies /api/v1/* + SSE to FASTAPI_BASE_URL (default http://127.0.0.1:8000)
 ```
 
 ---
 
 ## Environment Reference (`.env`)
 
-All runtime secrets and tuning knobs are loaded from `.env` or container environment variables (never committed to Git).
+All runtime secrets, RiskGuard thresholds, and tuning knobs are loaded from `.env` or container environment variables (never committed to Git).
 
 | Variable | Default | Purpose |
 | :------- | :------ | :------ |
 | `API_SECRET_KEY` | *(unset)* | Shared secret enforced via constant-time `secrets.compare_digest` on `/api/v1/*`, `/metrics`, and `/mcp`. Unset runs in open local mode. |
 | `API_HOST` / `API_PORT` | `0.0.0.0` / `8000` | Uvicorn bind address and port. |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowed CORS origins (`API_CORS_ORIGINS` alias supported). |
-| `BYBIT_MAIN_API_KEY` | *(optional)* | Bybit V5 API key (optional; public linear market scanning is keyless). |
-| `BYBIT_MAIN_SECRET_KEY` | *(optional)* | Bybit V5 API secret (optional for public market endpoints). |
-| `BYBIT_TESTNET` | `false` | Route REST and WebSocket traffic to Bybit Testnet when `true`. |
-| `BYBIT_WS_URL` | *(unset)* | Optional WebSocket endpoint override (useful for local relays or custom endpoints). |
+| `BYBIT_MAIN_API_KEY` / `BYBIT_MAIN_SECRET_KEY` | *(optional)* | Bybit V5 API credentials (optional; public linear market scanning is keyless; required only for live Bybit order execution). |
+| `BYBIT_TESTNET` | `false` | Route Bybit REST, WebSocket, and CCXT sandbox traffic to Testnet when `true`. |
+| `BYBIT_WS_URL` | *(unset)* | Optional WebSocket endpoint override. |
 | `BYBIT_DB_PATH` | `data/bot_data.db` | SQLite WAL database path (container default: `/app/data/bot_data.db`). |
+| `EXECUTION_MODE` | `paper` | Execution router mode (`paper` simulates fills in SQLite; `live` requires `LIVE_TRADING_CONFIRMED=true` + credentials). |
+| `LIVE_TRADING_CONFIRMED` | `false` | Explicit secondary safety lock required before any live CCXT order can be routed. |
+| `DEFAULT_EXCHANGE` / `DEFAULT_MARKET_TYPE` | `bybit` / `swap` | Default CCXT target venue and market type (`swap` or `spot`). |
+| `MAX_OPEN_POSITIONS` | `5` | Maximum concurrent open positions allowed by `RiskGuard`. |
+| `MAX_NOTIONAL_USD` | `1000.0` | Maximum per-order notional value in USD. |
+| `MAX_RISK_PER_TRADE_PCT` | `1.0` | Maximum percentage of equity risked per trade (`qty * |entry - stop_loss|`). |
+| `MAX_DAILY_LOSS_USD` | `250.0` | Daily realized loss circuit breaker threshold in USD. |
+| `<EXCHANGE>_API_KEY` / `<EXCHANGE>_API_SECRET` | *(optional)* | Per-exchange CCXT credentials (e.g., `BINANCE_API_KEY`, `OKX_PASSWORD`, `KUCOIN_PASSPHRASE`, `HYPERLIQUID_WALLET_ADDRESS`, `HYPERLIQUID_PRIVATE_KEY`, `<EXCHANGE>_SANDBOX`). |
 | `GEMINI_API_KEY` | *(unset)* | Google Gemini API key for live `gemini-3.8-flash` confluence evaluation; unset activates deterministic fallback. |
 | `GEMINI_MODEL` | `gemini-3.8-flash` | Target Gemini model identifier (legacy `gemini-2.5-*` and older defaults auto-upgrade to `gemini-3.8-flash`). |
 | `METRICS_ENABLED` | `true` | Enables Prometheus `/metrics` endpoint (`false` returns `404`). |
 | `OTEL_ENABLED` | `false` | Enables OTLP HTTP span export when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured. |
 | `OTEL_SERVICE_NAME` | `bybit-scanner-bot` | OpenTelemetry `service.name` resource attribute. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset)* | OTLP HTTP collector URL for trace export. |
-| `TELEGRAM_BOT_TOKEN` | *(optional)* | Telegram bot token for signal alerts and `/status`, `/signals` commands. |
-| `TELEGRAM_USER_ID` | *(optional)* | Admin Telegram user ID. |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_USER_ID` | *(optional)* | Telegram bot token and admin user ID for signal alerts and `/status`, `/signals` commands. |
 | `SCANNER_MAX_WORKERS` | `5` | `ThreadPoolExecutor` worker count for multi-symbol REST fallback cycles. |
 | `SIGNAL_COOLDOWN_SECONDS` | `300` | Per-`(symbol, period, direction)` deduplication window in seconds. |
 
@@ -87,7 +93,7 @@ docker compose up -d --build
 
 ### Dokploy Deployment
 1. Connect the repository to a **Dokploy** Application using the root `Dockerfile` (or Compose using root `docker-compose.yml`).
-2. Set environment variables (`API_SECRET_KEY`, `BYBIT_TESTNET`, `GEMINI_API_KEY`, `METRICS_ENABLED=true`) in Dokploy's Environment tab.
+2. Set environment variables (`API_SECRET_KEY`, `EXECUTION_MODE=paper`, `BYBIT_TESTNET`, `GEMINI_API_KEY`, `METRICS_ENABLED=true`) in Dokploy's Environment tab.
 3. Mount a persistent volume to `/app/data` so `bot_data.db` survives redeployments.
 4. Configure the healthcheck path to `/health/live` (port `8000`).
 5. Optionally store the Dokploy deploy webhook URL in GitHub repository secret `DOKPLOY_WEBHOOK_URL` for automated tag/manual releases.
@@ -102,7 +108,7 @@ docker compose --profile observability up -d --build
 ```
 
 - **Prometheus (`http://localhost:9090`)**: Scrapes `bot:8000/metrics` every `15s` using `deploy/prometheus/prometheus.yml`. If `API_SECRET_KEY` is enabled, update `deploy/prometheus/prometheus.yml` with `authorization` / `X-API-Key` headers or restrict scraping to an internal network.
-- **Grafana (`http://localhost:3001`)**: Pre-provisioned via `deploy/grafana/provisioning/` with `deploy/grafana/bybit-scanner-dashboard.json` (`uid: bybit-scanner-v5`) visualizing all 10 `scanner_*` metrics (`admin` / `admin` by default, overridable with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`).
+- **Grafana (`http://localhost:3001`)**: Pre-provisioned via `deploy/grafana/provisioning/` with `deploy/grafana/bybit-scanner-dashboard.json` (`uid: bybit-scanner-v5`) visualizing all **13 `scanner_*` metrics** (`admin` / `admin` by default, overridable with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`).
 
 ---
 

@@ -64,9 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strategy-version",
-        choices=["v1", "v2"],
-        default="v2",
-        help="Strategy engine version (default: v2).",
+        choices=["v1", "v2", "v3"],
+        default="v3",
+        help="Strategy engine version (default: v3).",
     )
     parser.add_argument(
         "--use-synthetic",

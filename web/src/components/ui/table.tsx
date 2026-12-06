@@ -3,20 +3,25 @@ import { cn } from "@/lib/utils";
 
 export interface TableProps extends React.TableHTMLAttributes<HTMLTableElement> {
   containerLabel?: string;
+  responsiveStack?: boolean;
 }
 
 export const Table = React.forwardRef<HTMLTableElement, TableProps>(
-  ({ className, containerLabel = "Data table", ...props }, ref) => (
+  (
+    { className, containerLabel = "Data table", responsiveStack = false, ...props },
+    ref
+  ) => (
     <div
       tabIndex={0}
       role="region"
       aria-label={containerLabel}
-      className="relative w-full overflow-x-auto focus-visible:outline-2 focus-visible:outline-ring rounded-md"
+      className="table-wrapper relative w-full overflow-x-auto focus-visible:outline-2 focus-visible:outline-ring rounded-md"
     >
       <table
         ref={ref}
         className={cn(
-          "w-full caption-bottom border-collapse text-xs text-foreground",
+          "w-full caption-bottom text-xs text-foreground",
+          responsiveStack && "responsive-stack-table",
           className
         )}
         {...props}

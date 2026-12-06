@@ -1,4 +1,4 @@
-"""Tests for FastAPI health/metrics/15 v1 routes, Gemini confluence, and all 13 MCP tools."""
+"""Tests for FastAPI health/metrics/23 v1 routes (incl. SSE & execution), Gemini, and all 17 MCP tools."""
 
 import json
 from types import SimpleNamespace
@@ -38,7 +38,7 @@ def test_health_and_metrics_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
         assert metrics_off.status_code == 404
 
 
-def test_all_15_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_all_23_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     closes, highs, lows = build_long_hh_lh_hh_series()
     klines_payload = {
         "timestamps": [1_700_000_000_000 + i * 900_000 for i in range(len(closes))],
@@ -110,7 +110,7 @@ def test_all_15_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
         # 2. GET /api/v1/telemetry
         r_tel = client.get("/api/v1/telemetry")
         assert r_tel.status_code == 200
-        assert len(r_tel.json()["metrics"]) == 10
+        assert len(r_tel.json()["metrics"]) == 13
 
         # 3. POST /api/v1/scanner/start
         r_start = client.post("/api/v1/scanner/start")
@@ -218,6 +218,96 @@ def test_all_15_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
         assert r_ws_stop.status_code == 200
         mock_manager.stop.assert_awaited_once()
 
+        # 16. GET /api/v1/events/stream?max_events=1 (SSE)
+        r_sse = client.get("/api/v1/events/stream", params={"max_events": 1})
+        assert r_sse.status_code == 200
+        assert "text/event-stream" in r_sse.headers.get("content-type", "")
+        assert "event: snapshot" in r_sse.text
+        assert "data:" in r_sse.text
+
+        # 17. GET /api/v1/execution/exchanges
+        r_exchanges = client.get("/api/v1/execution/exchanges")
+        assert r_exchanges.status_code == 200
+        ex_body = r_exchanges.json()
+        assert ex_body["featured_count"] == 8
+        assert ex_body["supported_ccxt_count"] >= 100
+
+        # 18. GET /api/v1/execution/status
+        r_exec_status = client.get("/api/v1/execution/status")
+        assert r_exec_status.status_code == 200
+        assert r_exec_status.json()["execution_mode"] == "paper"
+
+        # 19. POST /api/v1/execution/orders
+        r_order = client.post(
+            "/api/v1/execution/orders",
+            json={
+                "symbol": "BTCUSDT",
+                "direction": "LONG",
+                "exchange": "bybit",
+                "market_type": "swap",
+                "order_type": "market",
+                "notional_usd": 400.0,
+                "entry_price": 95000.0,
+                "stop_loss": 93000.0,
+                "take_profit": 99000.0,
+                "client_order_id": "api-cid-001",
+            },
+        )
+        assert r_order.status_code == 200
+        assert r_order.json()["status"] == "filled"
+
+        # 20. GET /api/v1/execution/orders
+        r_orders = client.get("/api/v1/execution/orders", params={"exchange": "bybit"})
+        assert r_orders.status_code == 200
+        assert r_orders.json()["count"] >= 1
+
+        # 21. GET /api/v1/execution/positions
+        r_positions = client.get("/api/v1/execution/positions", params={"status": "OPEN"})
+        assert r_positions.status_code == 200
+        assert r_positions.json()["count"] == 1
+
+        # 22. POST /api/v1/execution/orders/{client_order_id}/cancel (open order)
+        db.save_or_update_order(
+            client_order_id="api-open-cancel-1",
+            exchange_order_id="paper-open-1",
+            exchange="bybit",
+            ccxt_exchange_id="bybit",
+            market_type="swap",
+            mode="paper",
+            symbol="ETHUSDT",
+            ccxt_symbol="ETH/USDT:USDT",
+            direction="LONG",
+            side="buy",
+            order_type="limit",
+            status="open",
+            quantity=0.1,
+            entry_price=3000.0,
+        )
+        r_cancel = client.post("/api/v1/execution/orders/api-open-cancel-1/cancel")
+        assert r_cancel.status_code == 200
+        assert r_cancel.json()["canceled"] is True
+        assert r_cancel.json()["order"]["status"] == "canceled"
+
+        # 23. POST /api/v1/execution/positions/flatten
+        r_flatten = client.post("/api/v1/execution/positions/flatten", json={"symbol": "BTCUSDT"})
+        assert r_flatten.status_code == 200
+        assert r_flatten.json()["closed_count"] == 1
+
+
+def test_sse_events_stream_query_api_key_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("API_SECRET_KEY", "sse-secret-token")
+    app = create_app()
+    with TestClient(app) as client:
+        unauth = client.get("/api/v1/events/stream", params={"max_events": 1})
+        assert unauth.status_code == 401
+
+        authed = client.get(
+            "/api/v1/events/stream",
+            params={"max_events": 1, "api_key": "sse-secret-token"},
+        )
+        assert authed.status_code == 200
+        assert "event: snapshot" in authed.text
+
 
 def test_gemini_deterministic_fallback_and_mocked_interactions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
@@ -283,7 +373,7 @@ def test_gemini_deterministic_fallback_and_mocked_interactions(monkeypatch: pyte
     assert mock_client.interactions.create.call_count == 1
 
 
-async def test_mcp_lists_and_invokes_all_13_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_mcp_lists_and_invokes_all_17_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     closes, highs, lows = build_long_hh_lh_hh_series()
     klines_payload = {
         "timestamps": [1_700_000_000_000 + i * 900_000 for i in range(len(closes))],
@@ -345,6 +435,10 @@ async def test_mcp_lists_and_invokes_all_13_tools(monkeypatch: pytest.MonkeyPatc
         "manage_websocket_streams",
         "get_telemetry_summary",
         "get_top_volume_symbols",
+        "list_supported_exchanges",
+        "execute_signal_order",
+        "get_execution_ledger",
+        "flatten_execution_positions",
     }
     assert tool_names == expected_names
 
@@ -386,6 +480,23 @@ async def test_mcp_lists_and_invokes_all_13_tools(monkeypatch: pytest.MonkeyPatc
         ("manage_websocket_streams", {"action": "status"}),
         ("get_telemetry_summary", {}),
         ("get_top_volume_symbols", {"limit": 5}),
+        ("list_supported_exchanges", {}),
+        (
+            "execute_signal_order",
+            {
+                "symbol": "BTCUSDT",
+                "direction": "LONG",
+                "exchange": "bybit",
+                "market_type": "swap",
+                "notional_usd": 300.0,
+                "entry_price": 95000.0,
+                "stop_loss": 93000.0,
+                "take_profit": 99000.0,
+                "client_order_id": "mcp-cid-001",
+            },
+        ),
+        ("get_execution_ledger", {"limit": 10, "position_status": "OPEN"}),
+        ("flatten_execution_positions", {"symbol": "BTCUSDT", "exit_price": 96000.0}),
     ]
 
     for name, args in invocations:

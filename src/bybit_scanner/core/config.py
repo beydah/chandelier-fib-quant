@@ -60,6 +60,16 @@ class Settings(BaseSettings):
     scanner_max_workers: int = 5
     signal_cooldown_seconds: int = 300
 
+    # Multi-exchange execution & risk guardrails
+    execution_mode: str = "paper"
+    live_trading_confirmed: bool = False
+    default_exchange: str = "bybit"
+    default_market_type: str = "swap"
+    max_open_positions: int = 5
+    max_notional_usd: float = 1000.0
+    max_risk_per_trade_pct: float = 1.0
+    max_daily_loss_usd: float = 250.0
+
     @property
     def cors_origins_list(self) -> List[str]:
         """Return CORS origins parsed as a stripped list of strings."""
@@ -101,11 +111,75 @@ def validate_environment() -> bool:
 
 def get_bybit_credentials() -> Dict[str, str]:
     """Retrieve stored Bybit API and Secret keys from environment variables."""
-    api_key = os.getenv("BYBIT_MAIN_API_KEY")
-    secret_key = os.getenv("BYBIT_MAIN_SECRET_KEY")
+    api_key = os.getenv("BYBIT_MAIN_API_KEY") or os.getenv("BYBIT_API_KEY")
+    secret_key = os.getenv("BYBIT_MAIN_SECRET_KEY") or os.getenv("BYBIT_API_SECRET")
     if api_key and secret_key:
         return {"main_api_key": api_key, "main_secret_key": secret_key}
     return {}
+
+
+_EXCHANGE_ENV_ALIASES: Dict[str, str] = {
+    "binanceusdm": "BINANCE",
+    "binancecoinm": "BINANCE",
+    "kucoinfutures": "KUCOIN",
+    "gateio": "GATE",
+    "okex": "OKX",
+}
+
+
+def _first_env_value(keys: List[str]) -> Optional[str]:
+    """Return the first non-empty stripped environment variable from `keys`."""
+    for key in keys:
+        raw = os.getenv(key)
+        if raw is not None and raw.strip():
+            return raw.strip()
+    return None
+
+
+def get_exchange_credentials(exchange_id: str) -> Dict[str, Optional[str]]:
+    """Dynamically resolve exchange API credentials and sandbox flag from environment variables."""
+    normalized = str(exchange_id or "").strip().lower()
+    if not normalized:
+        return {
+            "api_key": None,
+            "api_secret": None,
+            "password": None,
+            "sandbox": None,
+            "wallet_address": None,
+            "private_key": None,
+        }
+
+    prefixes = [normalized.upper()]
+    alias_prefix = _EXCHANGE_ENV_ALIASES.get(normalized)
+    if alias_prefix and alias_prefix not in prefixes:
+        prefixes.append(alias_prefix)
+
+    api_key_vars: List[str] = []
+    secret_vars: List[str] = []
+    password_vars: List[str] = []
+    sandbox_vars: List[str] = []
+    wallet_vars: List[str] = []
+    private_key_vars: List[str] = []
+
+    for prefix in prefixes:
+        api_key_vars.extend([f"{prefix}_API_KEY", f"{prefix}_MAIN_API_KEY"])
+        secret_vars.extend([f"{prefix}_API_SECRET", f"{prefix}_MAIN_SECRET_KEY", f"{prefix}_SECRET_KEY"])
+        password_vars.extend([f"{prefix}_PASSWORD", f"{prefix}_PASSPHRASE"])
+        sandbox_vars.append(f"{prefix}_SANDBOX")
+        wallet_vars.append(f"{prefix}_WALLET_ADDRESS")
+        private_key_vars.append(f"{prefix}_PRIVATE_KEY")
+
+    if "BYBIT" in prefixes:
+        sandbox_vars.append("BYBIT_TESTNET")
+
+    return {
+        "api_key": _first_env_value(api_key_vars),
+        "api_secret": _first_env_value(secret_vars),
+        "password": _first_env_value(password_vars),
+        "sandbox": _first_env_value(sandbox_vars),
+        "wallet_address": _first_env_value(wallet_vars),
+        "private_key": _first_env_value(private_key_vars),
+    }
 
 
 def get_telegram_credentials() -> Dict[str, Optional[str]]:
