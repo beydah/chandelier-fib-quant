@@ -1,10 +1,20 @@
 import type {
+  BacktestEquityPoint,
+  BacktestRequestPayload,
   BacktestSummary,
+  BacktestTradeRecord,
   ControlPlaneSnapshot,
+  EvaluateSignalRequestPayload,
   GeminiConfluenceAssessment,
   InspectorSnapshot,
   ScannerSignal,
+  StrategyVersion,
   SymbolTicker,
+  WalkForwardFold,
+  WalkForwardPeriodPlateauStat,
+  WalkForwardRequestPayload,
+  WalkForwardSensitivityCell,
+  WalkForwardSuiteResult,
 } from "./types";
 
 export const SUPPORTED_SYMBOLS: SymbolTicker[] = [
@@ -196,6 +206,10 @@ export const GEMINI_CONFLUENCE_BY_SYMBOL: Record<
     pattern: "HH-LH-HH",
     confidence: 91,
     structuralVerdict: "CONFIRMED",
+    mode: "deterministic_fallback",
+    dataSource: "snapshot",
+    mtfAligned: true,
+    htfPeriod: "1h",
     chainSteps: [
       {
         step: "Step 1",
@@ -246,6 +260,10 @@ export const GEMINI_CONFLUENCE_BY_SYMBOL: Record<
     pattern: "LL-LH-LL",
     confidence: 87,
     structuralVerdict: "CONFIRMED",
+    mode: "deterministic_fallback",
+    dataSource: "snapshot",
+    mtfAligned: true,
+    htfPeriod: "1h",
     chainSteps: [
       {
         step: "Step 1",
@@ -296,6 +314,10 @@ export const GEMINI_CONFLUENCE_BY_SYMBOL: Record<
     pattern: "HH-LH-HH",
     confidence: 89,
     structuralVerdict: "CONFIRMED",
+    mode: "deterministic_fallback",
+    dataSource: "snapshot",
+    mtfAligned: true,
+    htfPeriod: "1h",
     chainSteps: [
       {
         step: "Step 1",
@@ -439,17 +461,26 @@ export const INSPECTOR_SNAPSHOTS: Record<SymbolTicker, InspectorSnapshot> = {
 };
 
 export const BACKTEST_SNAPSHOT: BacktestSummary = {
+  symbol: "BTCUSDT",
+  strategyVersion: "v2",
+  mtfEnabled: true,
+  trailingStop: true,
+  dataSource: "snapshot",
   windowLabel: "90D Linear Perpetual Replay · 15m / 1h",
   confirmationLagBars: 10,
   feeBps: 5.5,
   slippageBps: 3.0,
   totalTrades: 68,
+  winningTrades: 41,
+  losingTrades: 27,
   longWinRate: 63.2,
   shortWinRate: 56.7,
   overallWinRate: 60.3,
   profitFactor: 1.86,
+  sharpeRatio: 1.54,
   maxDrawdownPct: -6.4,
   netReturnPct: 38.4,
+  totalFees: 142.8,
   equityCurve: [
     { tradeIndex: 0, date: "Sep 08", nonRepaintingEquity: 10000, naiveEquity: 10000, drawdownPct: 0.0 },
     { tradeIndex: 6, date: "Sep 16", nonRepaintingEquity: 10420, naiveEquity: 10880, drawdownPct: -1.1 },
@@ -478,6 +509,7 @@ export const BACKTEST_SNAPSHOT: BacktestSummary = {
       netPnlUsd: 462.5,
       netPnlPct: 1.76,
       outcome: "WIN",
+      exitReason: "take_profit",
     },
     {
       id: "bt-1041",
@@ -492,6 +524,7 @@ export const BACKTEST_SNAPSHOT: BacktestSummary = {
       netPnlUsd: 418.2,
       netPnlPct: 2.31,
       outcome: "WIN",
+      exitReason: "take_profit",
     },
     {
       id: "bt-1040",
@@ -506,6 +539,7 @@ export const BACKTEST_SNAPSHOT: BacktestSummary = {
       netPnlUsd: -254.0,
       netPnlPct: -1.79,
       outcome: "LOSS",
+      exitReason: "stop_loss",
     },
     {
       id: "bt-1039",
@@ -520,6 +554,7 @@ export const BACKTEST_SNAPSHOT: BacktestSummary = {
       netPnlUsd: 511.8,
       netPnlPct: 4.46,
       outcome: "WIN",
+      exitReason: "trailing_stop",
     },
     {
       id: "bt-1038",
@@ -534,6 +569,7 @@ export const BACKTEST_SNAPSHOT: BacktestSummary = {
       netPnlUsd: -249.6,
       netPnlPct: -1.79,
       outcome: "LOSS",
+      exitReason: "stop_loss",
     },
     {
       id: "bt-1037",
@@ -548,9 +584,527 @@ export const BACKTEST_SNAPSHOT: BacktestSummary = {
       netPnlUsd: 478.4,
       netPnlPct: 1.72,
       outcome: "WIN",
+      exitReason: "take_profit",
     },
   ],
 };
+
+function roundTo(value: number, digits = 2): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function symbolSeedOffset(symbol: string): number {
+  const upper = symbol.toUpperCase();
+  if (upper.includes("ETH")) return 0.94;
+  if (upper.includes("SOL")) return 1.08;
+  return 1.0;
+}
+
+function symbolBasePrice(symbol: string): number {
+  const upper = symbol.toUpperCase();
+  if (upper.includes("ETH")) return 3418.2;
+  if (upper.includes("SOL")) return 214.85;
+  return 96420.5;
+}
+
+/**
+ * Deterministic quantitative fallback mirroring `gemini_evaluator._build_deterministic_evaluation`.
+ */
+export function buildDeterministicGeminiEvaluation(
+  payload: Partial<EvaluateSignalRequestPayload>
+): GeminiConfluenceAssessment {
+  const symbol = (payload.symbol || "BTCUSDT").toUpperCase();
+  const direction = payload.direction === "SHORT" ? "SHORT" : "LONG";
+  const pattern =
+    payload.pattern || (direction === "SHORT" ? "LL-LH-LL" : "HH-LH-HH");
+
+  const baseFallback =
+    GEMINI_CONFLUENCE_BY_SYMBOL[symbol as SymbolTicker] ??
+    GEMINI_CONFLUENCE_BY_SYMBOL.BTCUSDT;
+
+  const price = typeof payload.price === "number" ? payload.price : undefined;
+  const sl =
+    typeof payload.stop_loss === "number" ? payload.stop_loss : undefined;
+  const tp =
+    typeof payload.take_profit === "number" ? payload.take_profit : undefined;
+
+  let geometryValid = true;
+  let rr =
+    typeof payload.risk_reward === "number" && Number.isFinite(payload.risk_reward)
+      ? payload.risk_reward
+      : undefined;
+
+  if (price !== undefined && sl !== undefined && tp !== undefined && price > 0) {
+    geometryValid =
+      direction === "LONG" ? tp > price && price > sl : sl > price && price > tp;
+    if (rr === undefined && geometryValid) {
+      const risk = Math.abs(price - sl);
+      const reward = Math.abs(tp - price);
+      rr = risk > 0 ? roundTo(reward / risk, 2) : 0;
+    }
+  }
+
+  const rrVal = rr ?? 1.84;
+  let structuralVerdict: "CONFIRMED" | "WATCH" | "REJECTED" = "CONFIRMED";
+  let confidence = baseFallback.confidence;
+  let summary = baseFallback.summary;
+  let riskNote = baseFallback.riskNote;
+
+  if (!geometryValid) {
+    structuralVerdict = "REJECTED";
+    confidence = 25;
+    summary = `${symbol} ${direction} (${pattern}) failed deterministic price/SL/TP ordering validation.`;
+    riskNote =
+      "Invalid stop-loss or take-profit geometry relative to entry price; skip setup.";
+  } else if (rrVal >= 1.5) {
+    structuralVerdict = "CONFIRMED";
+    confidence = Math.round(Math.min(95, 65 + Math.min(rrVal, 3.0) * 8));
+    summary = `${symbol} ${direction} (${pattern}) passed deterministic 5-step AxB geometry checks with R:R ${rrVal.toFixed(
+      2
+    )} and 1h MTF structural alignment.`;
+    riskNote =
+      sl !== undefined
+        ? `Invalidation anchored at Fib 1.272 stop $${sl.toLocaleString("en-US")}; monitor liquidity near target.`
+        : baseFallback.riskNote;
+  } else if (rrVal >= 1.0) {
+    structuralVerdict = "WATCH";
+    confidence = 58;
+    summary = `${symbol} ${direction} (${pattern}) has valid geometry but moderate R:R (${rrVal.toFixed(
+      2
+    )}).`;
+    riskNote =
+      "Wait for deeper pullback toward the 0.618–0.786 Fibonacci pocket before entry.";
+  } else {
+    structuralVerdict = "REJECTED";
+    confidence = 35;
+    summary = `${symbol} ${direction} (${pattern}) has sub-1.0 risk/reward (${rrVal.toFixed(
+      2
+    )}).`;
+    riskNote = "Risk exceeds reward; skip setup unless stop-loss tightens.";
+  }
+
+  const mtfAligned = payload.mtf_aligned !== false;
+  const htfPeriod = payload.htf_period || "1h";
+
+  return {
+    symbol,
+    model: "gemini-3.8-flash",
+    evaluatedAt: `${new Date().toISOString().slice(11, 19)} UTC`,
+    direction,
+    pattern,
+    confidence,
+    structuralVerdict,
+    mode: "deterministic_fallback",
+    dataSource: "snapshot",
+    mtfAligned,
+    htfPeriod,
+    chainSteps: baseFallback.chainSteps,
+    summary,
+    riskNote,
+  };
+}
+
+/**
+ * Deterministic parameter-responsive offline fallback for POST /api/v1/backtest.
+ */
+export function buildDeterministicBacktest(
+  payload: Partial<BacktestRequestPayload>
+): BacktestSummary {
+  const symbol = (payload.symbol || "BTCUSDT").toUpperCase();
+  const strategyVersion: StrategyVersion =
+    payload.strategy_version === "v1" ? "v1" : "v2";
+  const zigzagPeriod = Math.max(
+    5,
+    Math.min(21, Math.round(Number(payload.zigzag_period ?? 10)))
+  );
+  const feeBps = Math.max(
+    2,
+    Math.min(15, Number(payload.fee_bps ?? 5.5))
+  );
+  const slippageBps = Number(payload.slippage_bps ?? 2.0);
+  const mtfEnabled = payload.mtf_enabled ?? true;
+  const trailingStop = payload.trailing_stop_enabled ?? true;
+
+  const symMult = symbolSeedOffset(symbol);
+  const basePrice = symbolBasePrice(symbol);
+
+  // Parameter plateau centered around zigzag_period 10-13
+  const plateauPenalty = Math.abs(zigzagPeriod - 11) * 0.038;
+  const versionBoost = strategyVersion === "v2" ? 0.28 : 0.0;
+  const mtfBoost = mtfEnabled ? 0.22 : -0.06;
+  const trailBoost = trailingStop ? 0.14 : -0.04;
+  const feeDrag = (feeBps - 5.5) * 0.032;
+
+  const profitFactor = roundTo(
+    Math.max(0.72, (1.28 + versionBoost + mtfBoost + trailBoost - plateauPenalty - feeDrag) * symMult),
+    2
+  );
+  const totalTrades = Math.max(
+    18,
+    Math.round(
+      (strategyVersion === "v2" ? 72 : 94) -
+        (mtfEnabled ? 12 : 0) -
+        (zigzagPeriod - 5) * 1.4
+    )
+  );
+  const overallWinRate = roundTo(
+    Math.max(
+      38,
+      Math.min(
+        74,
+        46 +
+          (strategyVersion === "v2" ? 8.5 : 0) +
+          (mtfEnabled ? 5.2 : 0) +
+          (trailingStop ? 2.4 : 0) -
+          Math.abs(zigzagPeriod - 11) * 0.65 -
+          (feeBps - 5.5) * 0.35
+      )
+    ),
+    1
+  );
+  const longWinRate = roundTo(Math.min(78, overallWinRate + 2.9), 1);
+  const shortWinRate = roundTo(Math.max(35, overallWinRate - 3.6), 1);
+  const winningTrades = Math.round((totalTrades * overallWinRate) / 100);
+  const losingTrades = Math.max(0, totalTrades - winningTrades);
+
+  const netReturnPct = roundTo(
+    (profitFactor - 1.0) * 44.5 - feeBps * 0.65 + (trailingStop ? 3.2 : 0),
+    1
+  );
+  const maxDrawdownPct = roundTo(
+    -Math.max(
+      2.8,
+      11.4 -
+        (strategyVersion === "v2" ? 2.8 : 0) -
+        (mtfEnabled ? 1.8 : 0) -
+        (trailingStop ? 1.1 : 0) +
+        feeBps * 0.18
+    ),
+    1
+  );
+  const sharpeRatio = roundTo(
+    Math.max(0.25, (profitFactor - 0.85) * 1.52),
+    2
+  );
+  const totalFees = roundTo(totalTrades * feeBps * 0.41, 2);
+
+  const dates = [
+    "Sep 08",
+    "Sep 16",
+    "Sep 24",
+    "Oct 02",
+    "Oct 10",
+    "Oct 18",
+    "Oct 26",
+    "Nov 03",
+    "Nov 11",
+    "Nov 19",
+    "Nov 27",
+    "Dec 05",
+  ];
+
+  const finalEq = 10000 * (1 + netReturnPct / 100);
+  let peak = 10000;
+  const equityCurve: BacktestEquityPoint[] = dates.map((date, idx) => {
+    const progress = idx / (dates.length - 1);
+    const wave =
+      idx === 0 || idx === dates.length - 1
+        ? 0
+        : Math.sin(idx * 1.35 + zigzagPeriod * 0.2) *
+          Math.abs(maxDrawdownPct) *
+          38;
+    const eq = roundTo(
+      Math.max(7200, 10000 + (finalEq - 10000) * progress + wave),
+      2
+    );
+    if (eq > peak) peak = eq;
+    const dd = peak > 0 ? roundTo(((eq - peak) / peak) * 100, 2) : 0;
+    const naiveEq = roundTo(10000 + Math.max(4500, (finalEq - 10000) * 1.75) * progress, 2);
+    return {
+      tradeIndex: Math.round(progress * totalTrades),
+      date,
+      nonRepaintingEquity: eq,
+      naiveEquity: naiveEq,
+      drawdownPct: dd,
+    };
+  });
+
+  const trades: BacktestTradeRecord[] = [0, 1, 2, 3, 4, 5].map((i) => {
+    const isWin = i !== 2 && i !== 4;
+    const dir = i % 2 === 0 ? "LONG" : "SHORT";
+    const pattern = dir === "LONG" ? "HH-LH-HH" : "LL-LH-LL";
+    const entry = roundTo(basePrice * (0.97 + i * 0.008), basePrice > 1000 ? 2 : 4);
+    const movePct = isWin
+      ? (dir === "LONG" ? 1 : -1) * (0.017 + (trailingStop ? 0.004 : 0))
+      : (dir === "LONG" ? -1 : 1) * 0.014;
+    const exit = roundTo(entry * (1 + movePct), basePrice > 1000 ? 2 : 4);
+    const rMult = isWin ? roundTo(1.55 + (trailingStop ? 0.35 : 0) - i * 0.04, 2) : -1.0;
+    const netPct = roundTo((isWin ? 1.85 : -1.42) - feeBps * 0.04, 2);
+    const netUsd = roundTo(netPct * 245, 2);
+    return {
+      id: `bt-${symbol.toLowerCase()}-${1042 - i}`,
+      closedAt: `2026-12-0${Math.max(1, 5 - Math.floor(i / 2))} ${10 + i * 2}:15`,
+      symbol,
+      direction: dir,
+      pattern,
+      entryPrice: entry,
+      exitPrice: exit,
+      confirmationLagBars: zigzagPeriod,
+      rMultiple: rMult,
+      netPnlUsd: netUsd,
+      netPnlPct: netPct,
+      outcome: isWin ? "WIN" : "LOSS",
+      exitReason: isWin
+        ? trailingStop && i % 3 === 0
+          ? "trailing_stop"
+          : "take_profit"
+        : "stop_loss",
+    };
+  });
+
+  return {
+    symbol,
+    strategyVersion,
+    mtfEnabled,
+    trailingStop,
+    dataSource: "snapshot",
+    windowLabel: `90D Linear Perpetual Replay · ${symbol} · ${strategyVersion.toUpperCase()}${mtfEnabled ? " + 1h MTF" : ""}`,
+    confirmationLagBars: zigzagPeriod,
+    feeBps,
+    slippageBps,
+    totalTrades,
+    winningTrades,
+    losingTrades,
+    longWinRate,
+    shortWinRate,
+    overallWinRate,
+    profitFactor,
+    sharpeRatio,
+    maxDrawdownPct,
+    netReturnPct,
+    totalFees,
+    equityCurve,
+    trades,
+  };
+}
+
+/**
+ * Deterministic parameter-responsive offline fallback for POST /api/v1/backtest/walk-forward.
+ */
+export function buildDeterministicWalkForward(
+  payload: Partial<WalkForwardRequestPayload>
+): WalkForwardSuiteResult {
+  const symbol = (payload.symbol || "BTCUSDT").toUpperCase();
+  const strategyVersion: StrategyVersion =
+    payload.strategy_version === "v1" ? "v1" : "v2";
+  const mtfEnabled = payload.mtf_enabled ?? true;
+  const trailingStop = payload.trailing_stop_enabled ?? true;
+
+  const zigzagPeriods = [5, 8, 10, 13, 17, 21];
+  const feeBpsGrid = [2.0, 5.5, 10.0, 15.0];
+  const symMult = symbolSeedOffset(symbol);
+
+  const cells: WalkForwardSensitivityCell[] = [];
+  const byPeriod: WalkForwardPeriodPlateauStat[] = [];
+
+  for (const zp of zigzagPeriods) {
+    const periodCells: WalkForwardSensitivityCell[] = [];
+    for (const fee of feeBpsGrid) {
+      const distFromPlateau = Math.abs(zp - 11.2);
+      const basePf =
+        (strategyVersion === "v2" ? 1.56 : 1.18) +
+        (mtfEnabled ? 0.24 : -0.08) +
+        (trailingStop ? 0.14 : -0.05) -
+        distFromPlateau * 0.048 -
+        (fee - 2.0) * 0.031;
+
+      const profitFactor = roundTo(Math.max(0.68, basePf * symMult), 2);
+      const totalReturnPct = roundTo((profitFactor - 1.0) * 42.0 - fee * 0.55, 2);
+      const sharpeRatio = roundTo(Math.max(-0.4, (profitFactor - 0.92) * 1.65), 2);
+      const maxDrawdownPct = roundTo(
+        Math.max(2.9, 9.8 - (mtfEnabled ? 1.9 : 0) - (trailingStop ? 1.1 : 0) + fee * 0.16 + distFromPlateau * 0.15),
+        2
+      );
+      const totalTrades = Math.max(22, Math.round(78 - (mtfEnabled ? 10 : 0) - (zp - 5) * 1.5));
+      const winRatePct = roundTo(
+        Math.max(38, Math.min(72, 49 + (profitFactor - 1.0) * 14)),
+        1
+      );
+      const finalEquity = roundTo(10000 * (1 + totalReturnPct / 100), 2);
+      const totalFees = roundTo(totalTrades * fee * 0.42, 2);
+
+      const cell: WalkForwardSensitivityCell = {
+        zigzagPeriod: zp,
+        feeBps: fee,
+        totalReturnPct,
+        sharpeRatio,
+        profitFactor,
+        maxDrawdownPct,
+        winRatePct,
+        totalTrades,
+        finalEquity,
+        totalFees,
+      };
+      cells.push(cell);
+      periodCells.push(cell);
+    }
+
+    const n = periodCells.length;
+    const meanRet = periodCells.reduce((s, c) => s + c.totalReturnPct, 0) / n;
+    const meanSharpe = periodCells.reduce((s, c) => s + c.sharpeRatio, 0) / n;
+    const meanDd = periodCells.reduce((s, c) => s + c.maxDrawdownPct, 0) / n;
+    const meanTrades = periodCells.reduce((s, c) => s + c.totalTrades, 0) / n;
+    const posCells = periodCells.filter((c) => c.totalReturnPct > 0).length;
+
+    byPeriod.push({
+      zigzagPeriod: zp,
+      meanReturnPct: roundTo(meanRet, 2),
+      meanSharpeRatio: roundTo(meanSharpe, 2),
+      meanMaxDrawdownPct: roundTo(meanDd, 2),
+      meanTrades: roundTo(meanTrades, 1),
+      positiveFeeCells: posCells,
+      totalFeeCells: n,
+      plateauScore: roundTo(meanSharpe * 1.5 + meanRet * 0.08 - meanDd * 0.05, 3),
+    });
+  }
+
+  const bestCell = cells.reduce((best, cur) =>
+    cur.sharpeRatio > best.sharpeRatio ? cur : best
+  );
+  const bestPlateau = byPeriod.reduce((best, cur) =>
+    cur.plateauScore > best.plateauScore ? cur : best
+  );
+
+  const recommendedZigzagPeriod = bestPlateau.zigzagPeriod;
+  const profitableCells = cells.filter((c) => c.totalReturnPct > 0).length;
+
+  const foldPeriods = [
+    recommendedZigzagPeriod,
+    recommendedZigzagPeriod,
+    recommendedZigzagPeriod === 10 ? 13 : 10,
+    recommendedZigzagPeriod,
+  ];
+  const folds: WalkForwardFold[] = [0, 1, 2, 3].map((idx) => {
+    const isStart = idx * 90;
+    const isEnd = isStart + 210;
+    const oosStart = isEnd;
+    const oosEnd = oosStart + 95;
+    const isRet = roundTo(
+      (strategyVersion === "v2" ? 11.4 : 6.2) + (mtfEnabled ? 2.8 : -0.6) - idx * 0.7,
+      2
+    );
+    const oosRet = roundTo(
+      (strategyVersion === "v2" ? 8.9 : 3.4) + (mtfEnabled ? 2.4 : -1.1) + (trailingStop ? 1.2 : -0.8) - (idx === 2 ? 2.6 : idx * 0.5),
+      2
+    );
+    const isPf = roundTo(Math.max(0.95, 1.45 + isRet * 0.045), 2);
+    const oosPf = roundTo(Math.max(0.88, 1.28 + oosRet * 0.052), 2);
+
+    return {
+      foldIndex: idx,
+      isRange: [isStart, isEnd],
+      oosRange: [oosStart, oosEnd],
+      isBars: 210,
+      oosBars: 95,
+      selectedZigzagPeriod: foldPeriods[idx],
+      isMetrics: {
+        totalReturnPct: isRet,
+        sharpeRatio: roundTo(Math.max(0.4, (isPf - 0.9) * 1.6), 2),
+        maxDrawdownPct: roundTo(Math.max(2.1, 5.4 - (mtfEnabled ? 1.1 : 0)), 2),
+        profitFactor: isPf,
+        winRatePct: roundTo(Math.min(72, 54 + isRet * 0.6), 1),
+        totalTrades: 18 + idx,
+      },
+      oosMetrics: {
+        totalReturnPct: oosRet,
+        sharpeRatio: roundTo(Math.max(0.2, (oosPf - 0.9) * 1.55), 2),
+        maxDrawdownPct: roundTo(Math.max(2.4, 6.2 - (trailingStop ? 0.9 : 0)), 2),
+        profitFactor: oosPf,
+        winRatePct: roundTo(Math.min(70, 51 + oosRet * 0.75), 1),
+        totalTrades: 9 + (idx % 3),
+      },
+    };
+  });
+
+  const oosFoldsPositive = folds.filter(
+    (f) => f.oosMetrics.totalReturnPct > 0
+  ).length;
+  const oosTotalReturnPct = roundTo(
+    folds.reduce((acc, f) => acc * (1 + f.oosMetrics.totalReturnPct / 100), 1) * 100 -
+      100,
+    2
+  );
+  const meanIsSharpe =
+    folds.reduce((s, f) => s + f.isMetrics.sharpeRatio, 0) / folds.length;
+  const meanOosSharpe =
+    folds.reduce((s, f) => s + f.oosMetrics.sharpeRatio, 0) / folds.length;
+  const stabilityRatio = roundTo(
+    meanIsSharpe > 0 ? meanOosSharpe / meanIsSharpe : 0.85,
+    2
+  );
+  const oosTrades = folds.reduce((s, f) => s + f.oosMetrics.totalTrades, 0);
+  const oosPf = roundTo(
+    folds.reduce((s, f) => s + f.oosMetrics.profitFactor, 0) / folds.length,
+    2
+  );
+  const oosWinRate = roundTo(
+    folds.reduce((s, f) => s + f.oosMetrics.winRatePct, 0) / folds.length,
+    1
+  );
+  const oosMaxDd = roundTo(
+    Math.max(...folds.map((f) => f.oosMetrics.maxDrawdownPct)),
+    2
+  );
+
+  return {
+    symbol,
+    strategyVersion,
+    mtfEnabled,
+    trailingStop,
+    dataSource: "snapshot",
+    recommendedZigzagPeriod,
+    stabilityRatio,
+    zigzagPeriods,
+    feeBpsGrid,
+    cells,
+    bestCell,
+    plateauSummary: {
+      bestPlateauPeriod: recommendedZigzagPeriod,
+      profitableCells,
+      totalCells: cells.length,
+      profitableCellRatio: roundTo(profitableCells / cells.length, 4),
+      byZigzagPeriod: byPeriod,
+    },
+    folds,
+    oosSummary: {
+      initialCapital: 10000,
+      finalEquity: roundTo(10000 * (1 + oosTotalReturnPct / 100), 2),
+      totalReturnPct: oosTotalReturnPct,
+      totalTrades: oosTrades,
+      winningTrades: Math.round((oosTrades * oosWinRate) / 100),
+      losingTrades: Math.max(0, oosTrades - Math.round((oosTrades * oosWinRate) / 100)),
+      winRatePct: oosWinRate,
+      maxDrawdownPct: oosMaxDd,
+      profitFactor: oosPf,
+      sharpeRatio: roundTo(meanOosSharpe, 2),
+      totalFees: roundTo(oosTrades * Number(payload.fee_bps ?? 5.5) * 0.42, 2),
+      nFolds: folds.length,
+      foldsPositiveOos: oosFoldsPositive,
+      selectedZigzagPeriods: foldPeriods,
+    },
+  };
+}
+
+export const INITIAL_WALK_FORWARD_SNAPSHOT: WalkForwardSuiteResult =
+  buildDeterministicWalkForward({
+    symbol: "BTCUSDT",
+    strategy_version: "v2",
+    zigzag_period: 10,
+    fee_bps: 5.5,
+    mtf_enabled: true,
+    trailing_stop_enabled: true,
+  });
 
 export const INITIAL_CONTROL_PLANE_SNAPSHOT: ControlPlaneSnapshot = {
   dataSource: "snapshot",
@@ -578,6 +1132,10 @@ export const INITIAL_CONTROL_PLANE_SNAPSHOT: ControlPlaneSnapshot = {
     wait_time: 60,
     telegram_alerts_enabled: true,
     non_repainting_confirmation: true,
+    mtf_enabled: true,
+    ws_trigger_enabled: true,
+    trailing_stop_enabled: true,
+    strategy_version: "v2",
   },
   stream: {
     endpoint: "wss://stream.bybit.com/v5/public/linear",
@@ -596,6 +1154,8 @@ export const INITIAL_CONTROL_PLANE_SNAPSHOT: ControlPlaneSnapshot = {
       "tickers.SOLUSDT",
     ],
     rateLimitHeadroomPct: 94,
+    confirmedBarsReceived: 1248,
+    wsTriggeredScans: 312,
   },
   telemetry: {
     metricsEndpoint: "/metrics",

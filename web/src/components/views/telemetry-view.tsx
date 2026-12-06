@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { ShieldCheck, Radio, Save } from "lucide-react";
+import { Radio, Save, ShieldCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -96,6 +96,28 @@ export function TelemetryView({
               <span className="text-muted-foreground">Last Pong / RTT</span>
               <span className="font-mono tabular-nums-data">
                 {stream.lastPongAgoSec}s ago · {stream.pongRttMs} ms
+              </span>
+            </div>
+            <Separator />
+            <div className="flex items-center justify-between py-2 text-xs">
+              <span className="text-muted-foreground">
+                Confirmed Bars Received (confirm=true)
+              </span>
+              <span
+                data-testid="ws-confirmed-bars"
+                className="font-mono font-medium text-emerald-600 dark:text-emerald-400 tabular-nums-data"
+              >
+                {stream.confirmedBarsReceived.toLocaleString("en-US")}
+              </span>
+            </div>
+            <Separator />
+            <div className="flex items-center justify-between py-2 text-xs">
+              <span className="text-muted-foreground">WS-Triggered Scans</span>
+              <span
+                data-testid="ws-triggered-scans"
+                className="font-mono font-medium tabular-nums-data"
+              >
+                {stream.wsTriggeredScans.toLocaleString("en-US")}
               </span>
             </div>
             <Separator />
@@ -250,6 +272,67 @@ export function TelemetryView({
                   className="h-8 w-full rounded-md border border-input bg-background px-2.5 font-mono text-xs tabular-nums-data"
                 />
               </label>
+            </div>
+
+            <Separator />
+
+            <div className="flex items-center justify-between gap-4 py-1">
+              <div>
+                <div className="text-xs font-medium">1h MTF Trend Lock</div>
+                <div className="text-[11px] text-muted-foreground">
+                  Require higher-timeframe EMA20/EMA50 and ZigZag trend alignment before signal emission.
+                </div>
+              </div>
+              <Switch
+                data-testid="switch-mtf-enabled"
+                aria-label="Toggle 1h MTF Trend Lock"
+                checked={draft.mtf_enabled}
+                onCheckedChange={(checked) =>
+                  setDraft({ ...draft, mtf_enabled: checked })
+                }
+              />
+            </div>
+
+            <Separator />
+
+            <div className="flex items-center justify-between gap-4 py-1">
+              <div>
+                <div className="text-xs font-medium">
+                  confirm=true Live WS Kline Trigger
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  Dispatch event-driven symbol scans immediately upon confirmed WebSocket bar closes.
+                </div>
+              </div>
+              <Switch
+                data-testid="switch-ws-trigger-enabled"
+                aria-label="Toggle confirm=true Live WS Kline Trigger"
+                checked={draft.ws_trigger_enabled}
+                onCheckedChange={(checked) =>
+                  setDraft({ ...draft, ws_trigger_enabled: checked })
+                }
+              />
+            </div>
+
+            <Separator />
+
+            <div className="flex items-center justify-between gap-4 py-1">
+              <div>
+                <div className="text-xs font-medium">
+                  +1R Breakeven &amp; ATR Trailing
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  Move stop to breakeven at +1.0R peak excursion and ratchet via 2.2 x ATR14.
+                </div>
+              </div>
+              <Switch
+                data-testid="switch-trailing-stop-enabled"
+                aria-label="Toggle +1R Breakeven and ATR Trailing"
+                checked={draft.trailing_stop_enabled}
+                onCheckedChange={(checked) =>
+                  setDraft({ ...draft, trailing_stop_enabled: checked })
+                }
+              />
             </div>
 
             <Separator />

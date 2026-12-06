@@ -6,7 +6,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-# Set a temporary database path before importing backend.core.database so module-level init_db()
+# Set a temporary database path before importing bybit_scanner.core.database so module-level init_db()
 # never creates or mutates the repository's data/bot_data.db file during test collection.
 _BOOT_TMP_DIR = tempfile.mkdtemp(prefix="bybit_scanner_pytest_")
 os.environ["BYBIT_DB_PATH"] = os.path.join(_BOOT_TMP_DIR, "bootstrap.db")
@@ -20,13 +20,9 @@ atexit.register(_cleanup_boot_dir)
 
 import pytest  # noqa: E402
 
-# Import backend.api.app before backend.mcp.server so MCPServer resolves cleanly across all tests.
-import backend.api.app  # noqa: E402, F401
-from backend.api import routes as api_routes  # noqa: E402
-from backend.core import config as core_config  # noqa: E402
-from backend.core import database as db  # noqa: E402
-from backend.market import bybit_service  # noqa: E402
-from backend.market import scanner_engine  # noqa: E402
+from bybit_scanner.core import config as core_config  # noqa: E402
+from bybit_scanner.core import database as db  # noqa: E402
+from bybit_scanner.market import bybit_client, scanner_service, stream_manager  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -51,19 +47,17 @@ def isolated_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv(env_key, raising=False)
 
     core_config.clear_config_cache()
-    core_config.get_settings.cache_clear()
-    bybit_service.reset_session()
-    scanner_engine.clear_signal_cooldowns()
-    api_routes._stream_manager = None
+    bybit_client.reset_session()
+    scanner_service.clear_signal_cooldowns()
+    stream_manager.reset_stream_manager()
     db.init_db(str(test_db))
 
     yield test_db
 
-    status = scanner_engine.F_Get_Status_Scanner()
+    status = scanner_service.get_scanner_status()
     if status.get("status") in ("running", "waiting"):
-        scanner_engine.F_Stop_Scanner()
-    scanner_engine.clear_signal_cooldowns()
-    bybit_service.reset_session()
-    api_routes._stream_manager = None
+        scanner_service.stop_scanner()
+    scanner_service.clear_signal_cooldowns()
+    bybit_client.reset_session()
+    stream_manager.reset_stream_manager()
     core_config.clear_config_cache()
-    core_config.get_settings.cache_clear()

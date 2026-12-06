@@ -2,12 +2,12 @@
 
 from pathlib import Path
 import re
-import subprocess
+import subprocess  # nosec B404
 
 from fastapi.testclient import TestClient
 import pytest
 
-from backend.api.app import create_app
+from bybit_scanner.interfaces.api.app import create_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -28,11 +28,9 @@ def test_api_secret_key_enforced_across_v1_metrics_and_mcp(monkeypatch: pytest.M
     }
 
     with TestClient(app) as client:
-        # Public probes stay accessible for orchestrators
         assert client.get("/health/live").status_code == 200
         assert client.get("/health/ready").status_code == 200
 
-        # Missing or wrong token -> 401 across /api/v1/*, /metrics, and /mcp
         for path in ("/api/v1/status", "/metrics"):
             assert client.get(path).status_code == 401
             assert client.get(path, headers={"X-API-Key": "wrong"}).status_code == 401
@@ -138,7 +136,7 @@ def test_explicit_cors_policy() -> None:
 
 
 def test_tracked_files_secret_and_db_hygiene() -> None:
-    result = subprocess.run(
+    result = subprocess.run(  # nosec B603 B607
         ["git", "ls-files"],
         cwd=REPO_ROOT,
         capture_output=True,

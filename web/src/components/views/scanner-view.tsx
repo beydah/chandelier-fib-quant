@@ -1,7 +1,13 @@
 "use client";
 
 import * as React from "react";
-import { CheckCircle2, AlertTriangle, Search, Sparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Loader2,
+  Search,
+  Sparkles,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,8 +26,14 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { evaluateSignalWithGemini } from "@/lib/api-client";
 import { GEMINI_CONFLUENCE_BY_SYMBOL } from "@/lib/demo-data";
-import type { ScannerSignal, SignalDirection, SymbolTicker } from "@/lib/types";
+import type {
+  GeminiConfluenceAssessment,
+  ScannerSignal,
+  SignalDirection,
+  SymbolTicker,
+} from "@/lib/types";
 import { cn, formatPrice, formatUsdCompact } from "@/lib/utils";
 
 interface ScannerViewProps {
@@ -41,6 +53,10 @@ export function ScannerView({
     "ALL" | SignalDirection
   >("ALL");
   const [searchQuery, setSearchQuery] = React.useState("");
+  const [evaluating, setEvaluating] = React.useState(false);
+  const [evaluationsBySymbol, setEvaluationsBySymbol] = React.useState<
+    Record<SymbolTicker, GeminiConfluenceAssessment>
+  >(GEMINI_CONFLUENCE_BY_SYMBOL);
 
   const filteredSignals = React.useMemo(() => {
     const q = searchQuery.trim().toUpperCase();
@@ -55,7 +71,39 @@ export function ScannerView({
     });
   }, [signals, directionFilter, searchQuery]);
 
-  const assessment = GEMINI_CONFLUENCE_BY_SYMBOL[selectedSymbol];
+  const assessment = evaluationsBySymbol[selectedSymbol];
+  const activeSignal = React.useMemo(
+    () => signals.find((sig) => sig.symbol === selectedSymbol),
+    [signals, selectedSymbol]
+  );
+
+  async function handleEvaluateGemini() {
+    setEvaluating(true);
+    try {
+      const result = await evaluateSignalWithGemini({
+        symbol: selectedSymbol,
+        direction: activeSignal?.direction ?? assessment.direction,
+        period: activeSignal?.period ?? "15m",
+        price: activeSignal?.price,
+        stop_loss: activeSignal?.stopLoss,
+        take_profit: activeSignal?.takeProfit,
+        risk_reward: activeSignal?.rrRatio,
+        pattern: activeSignal?.pattern ?? assessment.pattern,
+        fib_levels: activeSignal?.fibLevels,
+        mtf_aligned: activeSignal ? activeSignal.chainValidated : true,
+        htf_period: "1h",
+      });
+      setEvaluationsBySymbol((prev) => ({
+        ...prev,
+        [selectedSymbol]: result,
+      }));
+    } finally {
+      setEvaluating(false);
+    }
+  }
+
+  const isLiveMode =
+    assessment.mode === "live" && assessment.dataSource === "live";
 
   return (
     <div
@@ -214,7 +262,7 @@ export function ScannerView({
       </Card>
 
       <Card className="xl:col-span-4">
-        <CardHeader className="border-b border-border pb-4">
+        <CardHeader className="border-b border-border pb-4 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-1.5">
               <Sparkles className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
@@ -222,7 +270,11 @@ export function ScannerView({
             </CardTitle>
             <Badge
               variant={
-                assessment.structuralVerdict === "CONFIRMED" ? "long" : "warning"
+                assessment.structuralVerdict === "CONFIRMED"
+                  ? "long"
+                  : assessment.structuralVerdict === "REJECTED"
+                  ? "short"
+                  : "warning"
               }
             >
               {assessment.structuralVerdict} · {assessment.confidence}%
@@ -231,6 +283,42 @@ export function ScannerView({
           <CardDescription>
             {assessment.symbol} · {assessment.pattern} ({assessment.direction}) · Evaluated {assessment.evaluatedAt}
           </CardDescription>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge
+                variant={isLiveMode ? "long" : "outline"}
+                data-testid="gemini-mode-badge"
+              >
+                {isLiveMode ? "FastAPI Live" : "Deterministic Fallback"}
+              </Badge>
+              <Badge
+                variant={assessment.mtfAligned ? "long" : "warning"}
+                data-testid="gemini-mtf-badge"
+              >
+                {assessment.mtfAligned ? "1h MTF Aligned" : "1h MTF Divergent"}
+              </Badge>
+            </div>
+            <Button
+              size="xs"
+              variant="secondary"
+              data-testid="btn-evaluate-gemini"
+              aria-busy={evaluating}
+              disabled={evaluating}
+              onClick={handleEvaluateGemini}
+            >
+              {evaluating ? (
+                <>
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  <span>Evaluating...</span>
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3 w-3" aria-hidden="true" />
+                  <span>Evaluate with Gemini 3.8</span>
+                </>
+              )}
+            </Button>
+          </div>
         </CardHeader>
         <CardContent className="pt-4">
           <div className="space-y-3">

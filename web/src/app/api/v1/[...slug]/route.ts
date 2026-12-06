@@ -1,11 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
-import { INITIAL_CONTROL_PLANE_SNAPSHOT } from "@/lib/demo-data";
+import {
+  buildDeterministicBacktest,
+  buildDeterministicGeminiEvaluation,
+  buildDeterministicWalkForward,
+  INITIAL_CONTROL_PLANE_SNAPSHOT,
+} from "@/lib/demo-data";
 
 const FASTAPI_BASE = (
   process.env.FASTAPI_BASE_URL ||
   process.env.NEXT_PUBLIC_API_BASE_URL ||
   "http://127.0.0.1:8000"
 ).replace(/\/+$/, "");
+
+const COMPUTE_ENDPOINTS = new Set([
+  "ai/evaluate",
+  "backtest",
+  "backtest/walk-forward",
+]);
 
 function getOfflineFallback(path: string) {
   const snap = INITIAL_CONTROL_PLANE_SNAPSHOT;
@@ -46,17 +57,19 @@ async function proxyToFastApi(
     headers["Content-Type"] = contentType;
   }
 
-  try {
-    const body =
-      req.method === "GET" || req.method === "HEAD"
-        ? undefined
-        : await req.text();
+  let rawBody: string | undefined;
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    rawBody = await req.text();
+  }
 
+  const timeoutMs = COMPUTE_ENDPOINTS.has(subPath) ? 15000 : 1200;
+
+  try {
     const upstream = await fetch(targetUrl, {
       method: req.method,
       headers,
-      body,
-      signal: AbortSignal.timeout(1200),
+      body: rawBody,
+      signal: AbortSignal.timeout(timeoutMs),
       cache: "no-store",
     });
 
@@ -72,18 +85,60 @@ async function proxyToFastApi(
   }
 
   if (req.method === "PUT" || req.method === "POST") {
-    try {
-      const submitted = await req.json();
+    let submitted: Record<string, unknown> = {};
+    if (rawBody && rawBody.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawBody);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          submitted = parsed as Record<string, unknown>;
+        } else {
+          return NextResponse.json(
+            { error: "JSON payload must be an object" },
+            { status: 400 }
+          );
+        }
+      } catch {
+        return NextResponse.json(
+          { error: "Invalid JSON payload" },
+          { status: 400 }
+        );
+      }
+    }
+
+    if (req.method === "POST" && subPath === "ai/evaluate") {
       return NextResponse.json(
-        { dataSource: "snapshot", ...submitted },
-        { status: 200, headers: { "X-Bybit-Control-Source": "snapshot" } }
-      );
-    } catch {
-      return NextResponse.json(
-        { error: "Invalid JSON payload" },
-        { status: 400 }
+        buildDeterministicGeminiEvaluation(submitted),
+        {
+          status: 200,
+          headers: { "X-Bybit-Control-Source": "snapshot" },
+        }
       );
     }
+
+    if (req.method === "POST" && subPath === "backtest") {
+      return NextResponse.json(
+        buildDeterministicBacktest(submitted),
+        {
+          status: 200,
+          headers: { "X-Bybit-Control-Source": "snapshot" },
+        }
+      );
+    }
+
+    if (req.method === "POST" && subPath === "backtest/walk-forward") {
+      return NextResponse.json(
+        buildDeterministicWalkForward(submitted),
+        {
+          status: 200,
+          headers: { "X-Bybit-Control-Source": "snapshot" },
+        }
+      );
+    }
+
+    return NextResponse.json(
+      { dataSource: "snapshot", ...submitted },
+      { status: 200, headers: { "X-Bybit-Control-Source": "snapshot" } }
+    );
   }
 
   const fallback = getOfflineFallback(subPath);

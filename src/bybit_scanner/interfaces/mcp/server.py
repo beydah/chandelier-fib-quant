@@ -1,0 +1,392 @@
+"""Model Context Protocol (MCP) server exposing 13 scanner, AI, backtest, WS, and telemetry tools."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from mcp.server.mcpserver import MCPServer
+
+from bybit_scanner.core import config as core_config
+from bybit_scanner.core import database as db
+from bybit_scanner.core import telemetry
+from bybit_scanner.core.validators import (
+    interval_to_minutes,
+    resolve_bybit_interval,
+    validate_parity,
+    validate_symbol,
+)
+from bybit_scanner.domain.schemas import (
+    BacktestRequest,
+    EvaluateSignalRequest,
+    SettingsUpdateRequest,
+    StreamStartRequest,
+)
+from bybit_scanner.integrations import gemini_evaluator
+from bybit_scanner.market import bybit_client, scanner_service
+from bybit_scanner.market.stream_manager import get_stream_manager
+from bybit_scanner.strategy import backtester, walk_forward
+
+mcp = MCPServer(
+    "bybit-scanner-bot",
+    instructions=(
+        "Control plane and quantitative analysis tools for the Bybit ZigZag-Fibonacci "
+        "futures scanner, WebSocket kline stream buffers, Gemini confluence evaluation, "
+        "and causal walk-forward backtesting."
+    ),
+)
+
+
+@mcp.tool()
+def get_scanner_status() -> Dict[str, Any]:
+    """Return current hybrid scanner state, active mode, progress counters, and WS link health."""
+    return scanner_service.get_scanner_status()
+
+
+@mcp.tool()
+def start_market_scanner() -> Dict[str, Any]:
+    """Start the background hybrid WebSocket/REST market scanner."""
+    return scanner_service.start_scanner()
+
+
+@mcp.tool()
+def stop_market_scanner() -> Dict[str, Any]:
+    """Stop the background hybrid market scanner gracefully."""
+    return scanner_service.stop_scanner()
+
+
+@mcp.tool()
+def scan_single_symbol(
+    symbol: str,
+    period: str = "15m",
+    zigzag_period: Optional[int] = None,
+    strategy_version: Optional[str] = None,
+    mtf_enabled: Optional[bool] = None,
+    htf_period: Optional[str] = None,
+    notify: bool = False,
+    save_to_db: bool = True,
+) -> Dict[str, Any]:
+    """Scan a single Bybit linear perpetual symbol on the specified timeframe."""
+    clean_symbol = validate_symbol(symbol)
+    resolved_period = resolve_bybit_interval(period)
+    if htf_period is not None:
+        resolve_bybit_interval(htf_period)
+
+    signals = scanner_service.scan_single_symbol(
+        symbol=clean_symbol,
+        period=resolved_period,
+        zigzag_period=zigzag_period,
+        strategy_version=strategy_version,
+        mtf_enabled=mtf_enabled,
+        htf_period=htf_period,
+        notify=notify,
+        save_to_db=save_to_db,
+        trigger_source="rest",
+    )
+    return {
+        "symbol": clean_symbol,
+        "period": resolved_period,
+        "count": len(signals),
+        "signals": signals,
+    }
+
+
+@mcp.tool()
+def get_recent_signals(
+    limit: int = 50,
+    symbol: Optional[str] = None,
+    direction: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fetch recent ZigZag-Fibonacci signals from SQLite ordered newest first."""
+    clean_symbol = validate_symbol(symbol) if symbol else None
+    clean_direction: Optional[str] = None
+    if direction:
+        clean_direction = direction.strip().upper()
+        if clean_direction not in ("LONG", "SHORT"):
+            raise ValueError("direction must be 'LONG' or 'SHORT'.")
+
+    signals = db.get_recent_signals(
+        limit=max(1, min(int(limit), 1000)),
+        symbol=clean_symbol,
+        direction=clean_direction,
+    )
+    return {"count": len(signals), "signals": signals}
+
+
+@mcp.tool()
+def evaluate_signal_with_gemini(
+    symbol: str,
+    direction: str = "LONG",
+    period: str = "15m",
+    price: Optional[float] = None,
+    stop_loss: Optional[float] = None,
+    take_profit: Optional[float] = None,
+    risk_reward: Optional[float] = None,
+    pattern: Optional[str] = None,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evaluate signal geometry and confluence via Gemini 3.8 Flash with deterministic fallback."""
+    clean_symbol = validate_symbol(symbol)
+    clean_period = resolve_bybit_interval(period)
+    req = EvaluateSignalRequest(
+        symbol=clean_symbol,
+        direction=direction.strip().upper(),  # type: ignore[arg-type]
+        period=clean_period,
+        price=price,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+        risk_reward=risk_reward,
+        pattern=pattern,
+        reason=reason,
+    )
+    evaluation = gemini_evaluator.evaluate_signal(req.model_dump(exclude_none=True))
+    return evaluation.model_dump()
+
+
+@mcp.tool()
+def run_signal_backtest(
+    symbol: str = "BTCUSDT",
+    period: str = "15m",
+    htf_period: Optional[str] = None,
+    zigzag_period: int = 10,
+    initial_capital: float = 10_000.0,
+    position_size_pct: float = 1.0,
+    fee_bps: float = 5.5,
+    slippage_bps: float = 2.0,
+    allow_long: bool = True,
+    allow_short: bool = True,
+    candle_count: int = 300,
+    seed: int = 42,
+    use_synthetic: bool = True,
+    strategy_version: str = "v2",
+    trailing_stop_enabled: bool = True,
+) -> Dict[str, Any]:
+    """Run a causal non-repainting ZigZag-Fibonacci backtest on live or synthetic OHLCV bars."""
+    req = BacktestRequest(
+        symbol=validate_symbol(symbol) if symbol else "BTCUSDT",
+        period=period,
+        htf_period=htf_period,
+        zigzag_period=zigzag_period,
+        initial_capital=initial_capital,
+        position_size_pct=position_size_pct,
+        fee_bps=fee_bps,
+        slippage_bps=slippage_bps,
+        allow_long=allow_long,
+        allow_short=allow_short,
+        candle_count=candle_count,
+        seed=seed,
+        use_synthetic=use_synthetic,
+        strategy_version=strategy_version,  # type: ignore[arg-type]
+        trailing_stop_enabled=trailing_stop_enabled,
+    )
+    clean_symbol = validate_symbol(req.symbol or "BTCUSDT")
+    resolved_period = resolve_bybit_interval(req.period)
+    resolved_htf = resolve_bybit_interval(req.htf_period) if req.htf_period else None
+
+    candles: Any = None
+    source = "synthetic"
+    if not req.use_synthetic:
+        live_klines = bybit_client.fetch_klines(clean_symbol, resolved_period, limit=req.candle_count)
+        if live_klines and live_klines.get("closes"):
+            candles = live_klines
+            source = "bybit_rest"
+
+    if candles is None:
+        ltf_secs = interval_to_minutes(resolved_period) * 60
+        candles = backtester.generate_synthetic_bybit_candles(
+            count=req.candle_count,
+            seed=req.seed,
+            interval_seconds=ltf_secs,
+        )
+        source = "synthetic"
+
+    ltf_ms = interval_to_minutes(resolved_period) * 60_000
+    htf_ms = interval_to_minutes(resolved_htf or "1h") * 60_000
+    mtf_enabled = bool(resolved_htf and resolved_htf != resolved_period)
+
+    htf_candles: Any = None
+    if mtf_enabled and source == "bybit_rest" and resolved_htf is not None:
+        htf_candles = bybit_client.fetch_klines(clean_symbol, resolved_htf, limit=300)
+
+    summary = backtester.run_zigzag_fib_backtest(
+        candles=candles,
+        zigzag_period=req.zigzag_period,
+        initial_capital=req.initial_capital,
+        position_size_pct=req.position_size_pct,
+        fee_bps=req.fee_bps,
+        slippage_bps=req.slippage_bps,
+        allow_long=req.allow_long,
+        allow_short=req.allow_short,
+        strategy_version=req.strategy_version,
+        mtf_enabled=mtf_enabled,
+        htf_candles=htf_candles,
+        ltf_interval_ms=ltf_ms,
+        htf_interval_ms=htf_ms,
+        trailing_stop=req.trailing_stop_enabled,
+    )
+    return {
+        "symbol": clean_symbol,
+        "period": resolved_period,
+        "source": source,
+        **summary,
+    }
+
+
+@mcp.tool()
+def run_walk_forward_matrix(
+    symbol: str = "BTCUSDT",
+    period: str = "15m",
+    htf_period: Optional[str] = None,
+    zigzag_periods: Optional[List[int]] = None,
+    fee_bps: float = 5.5,
+    slippage_bps: float = 2.0,
+    n_splits: int = 4,
+    in_sample_ratio: float = 0.7,
+    initial_capital: float = 10_000.0,
+    candle_count: int = 600,
+    seed: int = 42,
+    use_synthetic: bool = True,
+    strategy_version: str = "v2",
+    mtf_enabled: bool = True,
+    trailing_stop_enabled: bool = True,
+) -> Dict[str, Any]:
+    """Run 2D parameter sensitivity matrix and rolling out-of-sample walk-forward validation."""
+    clean_symbol = validate_symbol(symbol)
+    resolved_period = resolve_bybit_interval(period)
+    resolved_htf = resolve_bybit_interval(htf_period) if htf_period else resolve_bybit_interval("1h")
+    periods_grid = tuple(zigzag_periods) if zigzag_periods else (5, 8, 10, 13, 17, 21)
+
+    candles: Any = None
+    source = "synthetic"
+    if not use_synthetic:
+        live_klines = bybit_client.fetch_klines(clean_symbol, resolved_period, limit=candle_count)
+        if live_klines and live_klines.get("closes"):
+            candles = live_klines
+            source = "bybit_rest"
+
+    if candles is None:
+        ltf_secs = interval_to_minutes(resolved_period) * 60
+        candles = backtester.generate_synthetic_bybit_candles(
+            count=candle_count,
+            seed=seed,
+            interval_seconds=ltf_secs,
+        )
+        source = "synthetic"
+
+    ltf_ms = interval_to_minutes(resolved_period) * 60_000
+    htf_ms = interval_to_minutes(resolved_htf) * 60_000
+    eff_mtf = bool(mtf_enabled and htf_ms > ltf_ms)
+
+    suite = walk_forward.run_walk_forward_suite(
+        candles=candles,
+        zigzag_periods=periods_grid,
+        n_splits=n_splits,
+        in_sample_ratio=in_sample_ratio,
+        strategy_version=strategy_version,
+        mtf_enabled=eff_mtf,
+        ltf_interval_ms=ltf_ms,
+        htf_interval_ms=htf_ms,
+        initial_capital=initial_capital,
+        fee_bps=fee_bps,
+        slippage_bps=slippage_bps,
+        trailing_stop=trailing_stop_enabled,
+    )
+    return {
+        "symbol": clean_symbol,
+        "period": resolved_period,
+        "htf_period": resolved_htf,
+        "source": source,
+        **suite,
+    }
+
+
+@mcp.tool()
+def get_scanner_settings() -> Dict[str, Any]:
+    """Retrieve persistent SQLite-backed scanner settings merged with defaults."""
+    return core_config.get_scanner_settings()
+
+
+@mcp.tool()
+def update_scanner_settings(
+    parity: Optional[str] = None,
+    min_leverage: Optional[int] = None,
+    min_volume: Optional[int] = None,
+    max_volume: Optional[int] = None,
+    zigzag_period: Optional[int] = None,
+    period_1: Optional[str] = None,
+    period_2: Optional[str] = None,
+    wait_time: Optional[int] = None,
+    mtf_enabled: Optional[bool] = None,
+    ws_trigger_enabled: Optional[bool] = None,
+    strategy_version: Optional[str] = None,
+    trailing_stop_enabled: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Validate and update persistent scanner settings atomically."""
+    clean_parity = validate_parity(parity) if parity is not None else None
+    if period_1 is not None:
+        resolve_bybit_interval(period_1)
+    if period_2 is not None:
+        resolve_bybit_interval(period_2)
+
+    req = SettingsUpdateRequest(
+        parity=clean_parity,
+        min_leverage=min_leverage,
+        min_volume=min_volume,
+        max_volume=max_volume,
+        zigzag_period=zigzag_period,
+        period_1=period_1,
+        period_2=period_2,
+        wait_time=wait_time,
+        mtf_enabled=mtf_enabled,
+        ws_trigger_enabled=ws_trigger_enabled,
+        strategy_version=strategy_version,  # type: ignore[arg-type]
+        trailing_stop_enabled=trailing_stop_enabled,
+    )
+    payload = req.model_dump(exclude_none=True)
+    updated = core_config.update_scanner_settings(**payload) if payload else True
+    return {"updated": updated, **core_config.get_scanner_settings()}
+
+
+@mcp.tool()
+async def manage_websocket_streams(
+    action: str = "status",
+    topics: Optional[List[str]] = None,
+    testnet: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Inspect or control Bybit V5 public linear WebSocket streams (status/start/stop/subscribe/unsubscribe)."""
+    normalized = action.strip().lower()
+    if normalized not in ("status", "start", "stop", "subscribe", "unsubscribe"):
+        raise ValueError("action must be one of: status, start, stop, subscribe, unsubscribe.")
+
+    req = StreamStartRequest(topics=topics, testnet=testnet)
+    manager = get_stream_manager()
+
+    if normalized == "start":
+        if req.topics:
+            await manager.subscribe(req.topics)
+        await manager.start()
+    elif normalized == "stop":
+        await manager.stop()
+    elif normalized == "subscribe":
+        if not req.topics:
+            raise ValueError("topics must be provided for subscribe action.")
+        await manager.subscribe(req.topics)
+    elif normalized == "unsubscribe":
+        if not req.topics:
+            raise ValueError("topics must be provided for unsubscribe action.")
+        await manager.unsubscribe(req.topics)
+
+    return {"action": normalized, **manager.get_status()}
+
+
+@mcp.tool()
+def get_telemetry_summary() -> Dict[str, Any]:
+    """Return Prometheus metric snapshot, runtime info, recent span count, and security checks."""
+    return telemetry.get_telemetry_summary()
+
+
+@mcp.tool()
+def get_top_volume_symbols(limit: int = 20, parity: Optional[str] = None) -> Dict[str, Any]:
+    """Return top linear perpetual contracts ranked by 24h quote volume."""
+    clean_parity = validate_parity(parity) if parity else None
+    symbols = bybit_client.fetch_top_volume_symbols(limit=limit, parity=clean_parity)
+    return {"count": len(symbols), "symbols": symbols}

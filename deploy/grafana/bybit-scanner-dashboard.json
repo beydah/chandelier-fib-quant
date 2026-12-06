@@ -435,6 +435,41 @@
       ],
       "title": "Gemini Confluence Latency",
       "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 28 },
+      "id": 11,
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum(rate(scanner_ws_triggered_scans_total[5m]))",
+          "legendFormat": "WS-Triggered Scans / sec",
+          "refId": "A"
+        }
+      ],
+      "title": "WebSocket-Triggered Symbol Scans",
+      "type": "timeseries"
     }
   ],
   "refresh": "15s",

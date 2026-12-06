@@ -1,4 +1,4 @@
-"""Tests for FastAPI health/metrics/v1 routes, Gemini confluence, and all 12 MCP tools."""
+"""Tests for FastAPI health/metrics/15 v1 routes, Gemini confluence, and all 13 MCP tools."""
 
 import json
 from types import SimpleNamespace
@@ -7,13 +7,12 @@ from unittest.mock import AsyncMock, MagicMock
 from fastapi.testclient import TestClient
 import pytest
 
-from backend.ai import gemini_service
-from backend.api import routes as api_routes
-from backend.api.app import create_app
-from backend.core import database as db
-from backend.market import bybit_service, scanner_engine
-from backend.mcp.server import mcp
-from tests.test_signal_and_backtest import _build_long_hh_lh_hh_series
+from bybit_scanner.core import database as db
+from bybit_scanner.integrations import gemini_evaluator
+from bybit_scanner.interfaces.api.app import create_app
+from bybit_scanner.interfaces.mcp.server import mcp
+from bybit_scanner.market import bybit_client, scanner_service, stream_manager
+from tests.test_strategy_mtf_and_walkforward import build_long_hh_lh_hh_series
 
 
 def test_health_and_metrics_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -39,8 +38,8 @@ def test_health_and_metrics_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
         assert metrics_off.status_code == 404
 
 
-def test_all_14_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
-    closes, highs, lows = _build_long_hh_lh_hh_series()
+def test_all_15_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
+    closes, highs, lows = build_long_hh_lh_hh_series()
     klines_payload = {
         "timestamps": [1_700_000_000_000 + i * 900_000 for i in range(len(closes))],
         "opens": list(closes),
@@ -50,24 +49,24 @@ def test_all_14_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
         "volumes": [1000.0] * len(closes),
     }
 
-    monkeypatch.setattr(bybit_service, "F_Get_Klines", lambda symbol, period, limit=300: klines_payload)
-    monkeypatch.setattr(bybit_service, "F_Get_Volume", lambda symbol: 25_000_000.0)
+    monkeypatch.setattr(bybit_client, "fetch_klines", lambda symbol, period, limit=300: klines_payload)
+    monkeypatch.setattr(bybit_client, "fetch_symbol_volume", lambda symbol: 25_000_000.0)
     monkeypatch.setattr(
-        bybit_service,
-        "F_Get_Symbol",
-        lambda: [
-            {"symbol": "ETHUSDT", "volume": 200_000_000.0},
+        bybit_client,
+        "fetch_top_volume_symbols",
+        lambda limit=20, parity=None: [
             {"symbol": "BTCUSDT", "volume": 900_000_000.0},
-        ],
+            {"symbol": "ETHUSDT", "volume": 200_000_000.0},
+        ][:limit],
     )
     monkeypatch.setattr(
-        scanner_engine,
-        "F_Start_Scanner",
+        scanner_service,
+        "start_scanner",
         lambda: {"status": "success", "message": "Scanner started."},
     )
     monkeypatch.setattr(
-        scanner_engine,
-        "F_Stop_Scanner",
+        scanner_service,
+        "stop_scanner",
         lambda: {"status": "success", "message": "Scanner stopped."},
     )
 
@@ -76,16 +75,18 @@ def test_all_14_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
     mock_manager.subscribe = AsyncMock()
     mock_manager.start = AsyncMock()
     mock_manager.stop = AsyncMock()
+    mock_manager.get_cached_klines.return_value = None
     mock_manager.get_status.return_value = {
         "connected": False,
         "ws_url": "wss://stream.bybit.com/v5/public/linear",
+        "protocol": "Bybit V5 Public Linear WS",
         "topics": ["tickers.BTCUSDT"],
         "messages_received": 0,
         "pings_sent": 0,
         "last_message_at": None,
         "last_error": None,
     }
-    monkeypatch.setattr(api_routes, "get_stream_manager", lambda: mock_manager)
+    stream_manager.set_stream_manager(mock_manager)
 
     db.save_signal(
         symbol="BTCUSDT",
@@ -109,7 +110,7 @@ def test_all_14_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
         # 2. GET /api/v1/telemetry
         r_tel = client.get("/api/v1/telemetry")
         assert r_tel.status_code == 200
-        assert len(r_tel.json()["metrics"]) == 9
+        assert len(r_tel.json()["metrics"]) == 10
 
         # 3. POST /api/v1/scanner/start
         r_start = client.post("/api/v1/scanner/start")
@@ -122,7 +123,10 @@ def test_all_14_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
         assert r_stop.json()["status"] == "success"
 
         # 5. GET /api/v1/scanner/scan/{symbol}
-        r_scan = client.get("/api/v1/scanner/scan/BTCUSDT", params={"period": "15m", "zigzag_period": 2})
+        r_scan = client.get(
+            "/api/v1/scanner/scan/BTCUSDT",
+            params={"period": "15m", "zigzag_period": 2, "strategy_version": "v1", "mtf_enabled": False},
+        )
         assert r_scan.status_code == 200
         assert r_scan.json()["symbol"] == "BTCUSDT"
         assert r_scan.json()["period"] == "15"
@@ -178,18 +182,38 @@ def test_all_14_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
         assert r_bt.json()["source"] == "synthetic"
         assert len(r_bt.json()["equity_curve"]) == 120
 
-        # 12. GET /api/v1/streams/status
+        # 12. POST /api/v1/backtest/walk-forward
+        r_wf = client.post(
+            "/api/v1/backtest/walk-forward",
+            json={
+                "symbol": "BTCUSDT",
+                "period": "15m",
+                "htf_period": "1h",
+                "zigzag_candidates": [5, 8, 10],
+                "candle_count": 320,
+                "train_bars": 180,
+                "test_bars": 40,
+            },
+        )
+        assert r_wf.status_code == 200
+        wf_body = r_wf.json()
+        assert wf_body["source"] == "synthetic"
+        assert "sensitivity_matrix" in wf_body
+        assert "walk_forward" in wf_body
+        assert "stability_ratio" in wf_body
+
+        # 13. GET /api/v1/streams/status
         r_ws_status = client.get("/api/v1/streams/status")
         assert r_ws_status.status_code == 200
         assert r_ws_status.json()["protocol"] == "Bybit V5 Public Linear WS"
 
-        # 13. POST /api/v1/streams/start
+        # 14. POST /api/v1/streams/start
         r_ws_start = client.post("/api/v1/streams/start", json={"topics": ["tickers.ETHUSDT"]})
         assert r_ws_start.status_code == 200
         mock_manager.subscribe.assert_awaited_once_with(["tickers.ETHUSDT"])
         mock_manager.start.assert_awaited_once()
 
-        # 14. POST /api/v1/streams/stop
+        # 15. POST /api/v1/streams/stop
         r_ws_stop = client.post("/api/v1/streams/stop")
         assert r_ws_stop.status_code == 200
         mock_manager.stop.assert_awaited_once()
@@ -197,10 +221,9 @@ def test_all_14_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_gemini_deterministic_fallback_and_mocked_interactions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
-    assert gemini_service.resolve_gemini_model() == "gemini-3.8-flash"
+    assert gemini_evaluator.resolve_gemini_model() == "gemini-3.8-flash"
 
-    # Deterministic fallback without GEMINI_API_KEY
-    confirmed = gemini_service.evaluate_signal(
+    confirmed = gemini_evaluator.evaluate_signal(
         {
             "symbol": "BTCUSDT",
             "direction": "LONG",
@@ -212,18 +235,17 @@ def test_gemini_deterministic_fallback_and_mocked_interactions(monkeypatch: pyte
     assert confirmed.mode == "deterministic_fallback"
     assert confirmed.structural_verdict == "CONFIRMED"
 
-    rejected = gemini_service.evaluate_signal(
+    rejected = gemini_evaluator.evaluate_signal(
         {
             "symbol": "BTCUSDT",
             "direction": "SHORT",
             "price": 100.0,
-            "stop_loss": 95.0,  # Invalid SL below entry for SHORT
+            "stop_loss": 95.0,
             "take_profit": 80.0,
         }
     )
     assert rejected.structural_verdict == "REJECTED"
 
-    # Mocked live google-genai Interactions API
     monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     mock_interaction = SimpleNamespace(
         outputs=[
@@ -244,9 +266,9 @@ def test_gemini_deterministic_fallback_and_mocked_interactions(monkeypatch: pyte
     )
     mock_client = MagicMock()
     mock_client.interactions.create.return_value = mock_interaction
-    monkeypatch.setattr(gemini_service.genai, "Client", lambda api_key: mock_client)
+    monkeypatch.setattr(gemini_evaluator.genai, "Client", lambda api_key: mock_client)
 
-    live_eval = gemini_service.evaluate_signal(
+    live_eval = gemini_evaluator.evaluate_signal(
         {
             "symbol": "BTCUSDT",
             "direction": "LONG",
@@ -261,8 +283,8 @@ def test_gemini_deterministic_fallback_and_mocked_interactions(monkeypatch: pyte
     assert mock_client.interactions.create.call_count == 1
 
 
-async def test_mcp_lists_and_invokes_all_12_tools(monkeypatch: pytest.MonkeyPatch) -> None:
-    closes, highs, lows = _build_long_hh_lh_hh_series()
+async def test_mcp_lists_and_invokes_all_13_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    closes, highs, lows = build_long_hh_lh_hh_series()
     klines_payload = {
         "timestamps": [1_700_000_000_000 + i * 900_000 for i in range(len(closes))],
         "opens": list(closes),
@@ -272,21 +294,21 @@ async def test_mcp_lists_and_invokes_all_12_tools(monkeypatch: pytest.MonkeyPatc
         "volumes": [1000.0] * len(closes),
     }
 
-    monkeypatch.setattr(bybit_service, "F_Get_Klines", lambda symbol, period, limit=300: klines_payload)
-    monkeypatch.setattr(bybit_service, "F_Get_Volume", lambda symbol: 15_000_000.0)
+    monkeypatch.setattr(bybit_client, "fetch_klines", lambda symbol, period, limit=300: klines_payload)
+    monkeypatch.setattr(bybit_client, "fetch_symbol_volume", lambda symbol: 15_000_000.0)
     monkeypatch.setattr(
-        bybit_service,
-        "F_Get_Symbol",
-        lambda: [{"symbol": "BTCUSDT", "volume": 500_000_000.0}],
+        bybit_client,
+        "fetch_top_volume_symbols",
+        lambda limit=20, parity=None: [{"symbol": "BTCUSDT", "volume": 500_000_000.0}],
     )
     monkeypatch.setattr(
-        scanner_engine,
-        "F_Start_Scanner",
+        scanner_service,
+        "start_scanner",
         lambda: {"status": "success", "message": "Scanner started."},
     )
     monkeypatch.setattr(
-        scanner_engine,
-        "F_Stop_Scanner",
+        scanner_service,
+        "stop_scanner",
         lambda: {"status": "success", "message": "Scanner stopped."},
     )
 
@@ -295,6 +317,7 @@ async def test_mcp_lists_and_invokes_all_12_tools(monkeypatch: pytest.MonkeyPatc
     mock_manager.unsubscribe = AsyncMock()
     mock_manager.start = AsyncMock()
     mock_manager.stop = AsyncMock()
+    mock_manager.get_cached_klines.return_value = None
     mock_manager.get_status.return_value = {
         "connected": False,
         "ws_url": "wss://stream.bybit.com/v5/public/linear",
@@ -304,7 +327,7 @@ async def test_mcp_lists_and_invokes_all_12_tools(monkeypatch: pytest.MonkeyPatc
         "last_message_at": None,
         "last_error": None,
     }
-    monkeypatch.setattr(api_routes, "get_stream_manager", lambda: mock_manager)
+    stream_manager.set_stream_manager(mock_manager)
 
     tools = await mcp.list_tools()
     tool_names = {tool.name for tool in tools}
@@ -316,6 +339,7 @@ async def test_mcp_lists_and_invokes_all_12_tools(monkeypatch: pytest.MonkeyPatc
         "get_recent_signals",
         "evaluate_signal_with_gemini",
         "run_signal_backtest",
+        "run_walk_forward_matrix",
         "get_scanner_settings",
         "update_scanner_settings",
         "manage_websocket_streams",
@@ -330,7 +354,15 @@ async def test_mcp_lists_and_invokes_all_12_tools(monkeypatch: pytest.MonkeyPatc
         ("stop_market_scanner", {}),
         (
             "scan_single_symbol",
-            {"symbol": "BTCUSDT", "period": "15m", "zigzag_period": 2, "notify": False, "save_to_db": True},
+            {
+                "symbol": "BTCUSDT",
+                "period": "15m",
+                "zigzag_period": 2,
+                "strategy_version": "v1",
+                "mtf_enabled": False,
+                "notify": False,
+                "save_to_db": True,
+            },
         ),
         ("get_recent_signals", {"limit": 5, "symbol": "BTCUSDT", "direction": "LONG"}),
         (
@@ -338,6 +370,17 @@ async def test_mcp_lists_and_invokes_all_12_tools(monkeypatch: pytest.MonkeyPatc
             {"symbol": "BTCUSDT", "direction": "LONG", "price": 126.0, "stop_loss": 91.84, "take_profit": 180.0},
         ),
         ("run_signal_backtest", {"symbol": "BTCUSDT", "period": "15", "zigzag_period": 5, "candle_count": 80}),
+        (
+            "run_walk_forward_matrix",
+            {
+                "symbol": "BTCUSDT",
+                "period": "15m",
+                "htf_period": "1h",
+                "zigzag_periods": [5, 8],
+                "n_splits": 2,
+                "candle_count": 260,
+            },
+        ),
         ("get_scanner_settings", {}),
         ("update_scanner_settings", {"parity": "USDT", "zigzag_period": 10}),
         ("manage_websocket_streams", {"action": "status"}),

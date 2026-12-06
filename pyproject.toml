@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bybit-scanner-bot"
-version = "0.2.0"
+version = "0.3.0"
 description = "Bybit Futures ZigZag Fibonacci Scanner Bot with FastAPI, Backtester, MCP, and Telegram integration."
 readme = "docs/README.md"
 requires-python = ">=3.11"
@@ -31,10 +31,10 @@ dependencies = [
     "opentelemetry-sdk>=1.46.0",
 ]
 
+[project.scripts]
+bybit-scanner = "bybit_scanner.cli:main"
+
 [project.optional-dependencies]
-gui = [
-    "PyQt6>=6.5.0",
-]
 dev = [
     "pytest>=9.0.3",
     "pytest-asyncio>=0.24.0",
@@ -42,11 +42,15 @@ dev = [
     "ruff>=0.8.0",
 ]
 
+[tool.setuptools]
+package-dir = {"" = "src"}
+
 [tool.setuptools.packages.find]
-include = ["backend*", "frontend*"]
+where = ["src"]
+include = ["bybit_scanner*"]
 
 [tool.pytest.ini_options]
-pythonpath = ["."]
+pythonpath = ["src"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

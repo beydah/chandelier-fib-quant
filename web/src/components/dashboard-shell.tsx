@@ -149,6 +149,10 @@ export function DashboardShell() {
           ...prev.stream,
           lastPongAgoSec: 1,
           pongRttMs: nextPong,
+          confirmedBarsReceived: prev.stream.confirmedBarsReceived + 1,
+          wsTriggeredScans:
+            prev.stream.wsTriggeredScans +
+            (prev.settings.ws_trigger_enabled ? 1 : 0),
         },
         telemetry: {
           ...prev.telemetry,

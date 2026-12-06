@@ -7,7 +7,7 @@ import re
 from PIL import Image
 import yaml
 
-from backend.core import telemetry
+from bybit_scanner.core import telemetry
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -43,6 +43,9 @@ def test_docs_relative_links_and_placeholders() -> None:
         assert "youruser" not in content.lower()
         assert "your-username" not in content.lower()
         assert "CODE_OF_CONDUCT.md" not in content
+        assert "backend/" not in content, f"Stale backend/ reference in {md_file.name}"
+        assert "python cli.py" not in content, f"Stale root cli.py reference in {md_file.name}"
+        assert "`cli.py`" not in content, f"Stale root cli.py reference in {md_file.name}"
 
         targets = md_link_re.findall(content) + img_src_re.findall(content)
         for raw_target in targets:
@@ -57,6 +60,7 @@ def test_dockerfile_and_compose_hardening() -> None:
     dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "USER appuser" in dockerfile_text
     assert "HEALTHCHECK" in dockerfile_text
+    assert "bybit_scanner" in dockerfile_text
 
     compose_data = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     services = compose_data["services"]
@@ -70,7 +74,7 @@ def test_dockerfile_and_compose_hardening() -> None:
     assert any("3001:3000" in str(p) for p in services["grafana"]["ports"])
 
 
-def test_grafana_dashboard_references_all_9_scanner_metrics() -> None:
+def test_grafana_dashboard_references_all_10_scanner_metrics() -> None:
     dashboard_path = REPO_ROOT / "deploy" / "grafana" / "bybit-scanner-dashboard.json"
     dashboard_raw = dashboard_path.read_text(encoding="utf-8")
     dashboard_json = json.loads(dashboard_raw)
@@ -80,7 +84,7 @@ def test_grafana_dashboard_references_all_9_scanner_metrics() -> None:
         family.name if not (family.type == "counter" and not family.name.endswith("_total")) else f"{family.name}_total"
         for family in telemetry.REGISTRY.collect()
     }
-    assert len(expected_metrics) == 9
+    assert len(expected_metrics) == 10
     for metric_name in expected_metrics:
         assert metric_name in dashboard_raw, f"Missing {metric_name} in Grafana dashboard"
 
@@ -89,7 +93,6 @@ def test_github_ci_minute_saving_config() -> None:
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     ci_data = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
 
-    # PyYAML parses top-level `on:` as boolean True or string "on" depending on YAML 1.1 rules
     triggers = ci_data.get("on", ci_data.get(True))
     assert isinstance(triggers, dict)
     assert "docs/**" in triggers["push"]["paths-ignore"]

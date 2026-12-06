@@ -6,6 +6,10 @@ export type SignalDirection = "LONG" | "SHORT";
 
 export type ZigZagLabel = "HH" | "LH" | "LL" | "HL";
 
+export type StrategyVersion = "v1" | "v2";
+
+export type EvaluationSourceMode = "live" | "deterministic_fallback";
+
 export interface FibLevels {
   "0.0": number;
   "0.382": number;
@@ -33,14 +37,33 @@ export interface ScannerSignal {
   fibLevels: FibLevels;
 }
 
+export interface EvaluateSignalRequestPayload {
+  symbol: string;
+  direction?: SignalDirection;
+  period?: string;
+  price?: number;
+  stop_loss?: number;
+  take_profit?: number;
+  risk_reward?: number;
+  pattern?: string;
+  reason?: string;
+  fib_levels?: Partial<FibLevels> | Record<string, number>;
+  mtf_aligned?: boolean;
+  htf_period?: string;
+}
+
 export interface GeminiConfluenceAssessment {
-  symbol: SymbolTicker;
-  model: "gemini-3.8-flash";
+  symbol: string;
+  model: string;
   evaluatedAt: string;
   direction: SignalDirection;
-  pattern: "HH-LH-HH" | "LL-LH-LL";
+  pattern: string;
   confidence: number;
   structuralVerdict: "CONFIRMED" | "WATCH" | "REJECTED";
+  mode: EvaluationSourceMode;
+  dataSource: "live" | "snapshot";
+  mtfAligned: boolean;
+  htfPeriod?: string;
   chainSteps: {
     step: string;
     mustTouch: string;
@@ -81,7 +104,7 @@ export interface BacktestEquityPoint {
   date: string;
   nonRepaintingEquity: number;
   drawdownPct: number;
-  naiveEquity: number;
+  naiveEquity?: number;
 }
 
 export interface BacktestTradeRecord {
@@ -89,7 +112,7 @@ export interface BacktestTradeRecord {
   closedAt: string;
   symbol: string;
   direction: SignalDirection;
-  pattern: "HH-LH-HH" | "LL-LH-LL";
+  pattern: string;
   entryPrice: number;
   exitPrice: number;
   confirmationLagBars: number;
@@ -97,22 +120,146 @@ export interface BacktestTradeRecord {
   netPnlUsd: number;
   netPnlPct: number;
   outcome: "WIN" | "LOSS";
+  exitReason?: string;
+}
+
+export interface BacktestRequestPayload {
+  symbol: string;
+  period?: string;
+  htf_period?: string | null;
+  zigzag_period: number;
+  fee_bps: number;
+  slippage_bps?: number;
+  strategy_version: StrategyVersion;
+  mtf_enabled: boolean;
+  trailing_stop_enabled: boolean;
+  candle_count?: number;
+  use_synthetic?: boolean;
 }
 
 export interface BacktestSummary {
+  symbol: string;
+  strategyVersion: StrategyVersion;
+  mtfEnabled: boolean;
+  trailingStop: boolean;
+  dataSource: "live" | "snapshot";
   windowLabel: string;
   confirmationLagBars: number;
   feeBps: number;
   slippageBps: number;
   totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
   longWinRate: number;
   shortWinRate: number;
   overallWinRate: number;
   profitFactor: number;
+  sharpeRatio: number;
   maxDrawdownPct: number;
   netReturnPct: number;
+  totalFees: number;
   equityCurve: BacktestEquityPoint[];
   trades: BacktestTradeRecord[];
+}
+
+export interface WalkForwardRequestPayload {
+  symbol: string;
+  period?: string;
+  htf_period?: string | null;
+  zigzag_period?: number;
+  zigzag_candidates?: number[];
+  fee_bps?: number;
+  slippage_bps?: number;
+  strategy_version: StrategyVersion;
+  mtf_enabled: boolean;
+  trailing_stop_enabled: boolean;
+  candle_count?: number;
+  n_splits?: number;
+  use_synthetic?: boolean;
+}
+
+export interface WalkForwardSensitivityCell {
+  zigzagPeriod: number;
+  feeBps: number;
+  totalReturnPct: number;
+  sharpeRatio: number;
+  profitFactor: number;
+  maxDrawdownPct: number;
+  winRatePct: number;
+  totalTrades: number;
+  finalEquity: number;
+  totalFees: number;
+}
+
+export interface WalkForwardPeriodPlateauStat {
+  zigzagPeriod: number;
+  meanReturnPct: number;
+  meanSharpeRatio: number;
+  meanMaxDrawdownPct: number;
+  meanTrades: number;
+  positiveFeeCells: number;
+  totalFeeCells: number;
+  plateauScore: number;
+}
+
+export interface WalkForwardFoldMetrics {
+  totalReturnPct: number;
+  sharpeRatio: number;
+  maxDrawdownPct: number;
+  profitFactor: number;
+  winRatePct: number;
+  totalTrades: number;
+}
+
+export interface WalkForwardFold {
+  foldIndex: number;
+  isRange: [number, number];
+  oosRange: [number, number];
+  isBars: number;
+  oosBars: number;
+  selectedZigzagPeriod: number;
+  isMetrics: WalkForwardFoldMetrics;
+  oosMetrics: WalkForwardFoldMetrics;
+}
+
+export interface WalkForwardOosSummary {
+  initialCapital: number;
+  finalEquity: number;
+  totalReturnPct: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  winRatePct: number;
+  maxDrawdownPct: number;
+  profitFactor: number;
+  sharpeRatio: number;
+  totalFees: number;
+  nFolds: number;
+  foldsPositiveOos: number;
+  selectedZigzagPeriods: number[];
+}
+
+export interface WalkForwardSuiteResult {
+  symbol: string;
+  strategyVersion: StrategyVersion;
+  mtfEnabled: boolean;
+  trailingStop: boolean;
+  dataSource: "live" | "snapshot";
+  recommendedZigzagPeriod: number;
+  stabilityRatio: number;
+  zigzagPeriods: number[];
+  feeBpsGrid: number[];
+  cells: WalkForwardSensitivityCell[];
+  bestCell: WalkForwardSensitivityCell;
+  plateauSummary: {
+    bestPlateauPeriod: number;
+    profitableCells: number;
+    totalCells: number;
+    profitableCellRatio: number;
+    byZigzagPeriod: WalkForwardPeriodPlateauStat[];
+  };
+  folds: WalkForwardFold[];
+  oosSummary: WalkForwardOosSummary;
 }
 
 export interface ScannerStatus {
@@ -139,6 +286,10 @@ export interface ScannerSettings {
   wait_time: number;
   telegram_alerts_enabled: boolean;
   non_repainting_confirmation: boolean;
+  mtf_enabled: boolean;
+  ws_trigger_enabled: boolean;
+  trailing_stop_enabled: boolean;
+  strategy_version: StrategyVersion;
 }
 
 export interface StreamStatus {
@@ -151,6 +302,8 @@ export interface StreamStatus {
   reconnects24h: number;
   subscribedTopics: string[];
   rateLimitHeadroomPct: number;
+  confirmedBarsReceived: number;
+  wsTriggeredScans: number;
 }
 
 export interface PrometheusMetricRow {
