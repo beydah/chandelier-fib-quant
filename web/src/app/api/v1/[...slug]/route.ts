@@ -7,9 +7,14 @@ import {
   FEATURED_EXECUTION_EXCHANGES,
   flattenOfflineExecutionPositions,
   getOfflineExecutionSnapshot,
+  getOfflineReconciliationStatus,
+  getOfflineV3Profiles,
   INITIAL_CONTROL_PLANE_SNAPSHOT,
+  INITIAL_PRIVATE_STREAM_STATUS,
+  runOfflineReconciliation,
   submitOfflineExecutionOrder,
   TOTAL_CCXT_EXCHANGES,
+  updateOfflineV3Profile,
 } from "@/lib/demo-data";
 import type {
   ExecutionOrderRequestPayload,
@@ -52,6 +57,16 @@ function getOfflineFallback(path: string) {
         dataSource: "snapshot",
         totalCcxtExchanges: TOTAL_CCXT_EXCHANGES,
         featuredExchanges: FEATURED_EXECUTION_EXCHANGES,
+      };
+    case "execution/reconcile/status":
+      return getOfflineReconciliationStatus();
+    case "execution/private-stream":
+      return INITIAL_PRIVATE_STREAM_STATUS;
+    case "strategy/v3-profiles":
+      return {
+        dataSource: "snapshot",
+        count: getOfflineV3Profiles().length,
+        profiles: getOfflineV3Profiles(),
       };
     default:
       return null;
@@ -349,6 +364,45 @@ async function proxyToFastApi(
           dataSource: "snapshot",
           closedCount: closed.length,
           closedPositions: closed,
+        },
+        {
+          status: 200,
+          headers: { "X-Bybit-Control-Source": "snapshot" },
+        }
+      );
+    }
+
+    if (req.method === "POST" && subPath === "execution/reconcile") {
+      return NextResponse.json(runOfflineReconciliation(), {
+        status: 200,
+        headers: { "X-Bybit-Control-Source": "snapshot" },
+      });
+    }
+
+    const privateStreamMatch = subPath.match(/^execution\/private-stream\/([^/]+)$/);
+    if (req.method === "POST" && privateStreamMatch) {
+      return NextResponse.json(
+        {
+          action: privateStreamMatch[1],
+          ...INITIAL_PRIVATE_STREAM_STATUS,
+        },
+        {
+          status: 200,
+          headers: { "X-Bybit-Control-Source": "snapshot" },
+        }
+      );
+    }
+
+    const v3ProfileMatch = subPath.match(/^strategy\/v3-profiles\/([^/]+)$/);
+    if (req.method === "PUT" && v3ProfileMatch) {
+      const sym = decodeURIComponent(v3ProfileMatch[1]).toUpperCase();
+      const updated = updateOfflineV3Profile(sym, submitted);
+      return NextResponse.json(
+        {
+          dataSource: "snapshot",
+          updated: true,
+          symbol: sym,
+          profile: updated,
         },
         {
           status: 200,

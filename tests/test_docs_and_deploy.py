@@ -74,7 +74,7 @@ def test_dockerfile_and_compose_hardening() -> None:
     assert any("3001:3000" in str(p) for p in services["grafana"]["ports"])
 
 
-def test_grafana_dashboard_references_all_13_scanner_metrics() -> None:
+def test_grafana_dashboard_references_all_scanner_metrics() -> None:
     dashboard_path = REPO_ROOT / "deploy" / "grafana" / "bybit-scanner-dashboard.json"
     dashboard_raw = dashboard_path.read_text(encoding="utf-8")
     dashboard_json = json.loads(dashboard_raw)
@@ -84,7 +84,7 @@ def test_grafana_dashboard_references_all_13_scanner_metrics() -> None:
         family.name if not (family.type == "counter" and not family.name.endswith("_total")) else f"{family.name}_total"
         for family in telemetry.REGISTRY.collect()
     }
-    assert len(expected_metrics) == 13
+    assert len(expected_metrics) == 16
     for metric_name in expected_metrics:
         assert metric_name in dashboard_raw, f"Missing {metric_name} in Grafana dashboard"
 

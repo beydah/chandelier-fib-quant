@@ -467,3 +467,73 @@ export interface RoutedSignalDraft {
   pattern: string;
   period: string;
 }
+
+export type ExecutionStreamEventType =
+  | "order_filled"
+  | "stop_triggered"
+  | "order_updated"
+  | "reconciliation_completed";
+
+export interface PrivateStreamStatus {
+  dataSource: "live" | "snapshot";
+  connected: boolean;
+  authenticated: boolean;
+  credentialsConfigured: boolean;
+  testnet: boolean;
+  state: "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
+  endpoint: string;
+  protocol: string;
+  subscribedTopics: string[];
+  heartbeatIntervalSec: number;
+  lastPongAgoSec: number;
+  pongRttMs: number;
+  reconnects: number;
+  messagesReceived: number;
+  eventsPublished: number;
+  fillsReceived: number;
+  stopsTriggered: number;
+  updatesReceived: number;
+  dedupDropped: number;
+  ordersMatched: number;
+  lastMessageAt: string | null;
+  lastError: string | null;
+}
+
+export interface ExecutionStreamEvent {
+  id: string;
+  eventType: ExecutionStreamEventType;
+  symbol: string;
+  orderId: string | null;
+  clientOrderId: string | null;
+  side: string | null;
+  orderStatus: string | null;
+  stopOrderType: string | null;
+  execPrice: number | null;
+  execQty: number | null;
+  closedPnl: number | null;
+  matchedOrder: boolean;
+  timestamp: string;
+  message: string;
+}
+
+export interface ReconciliationStatus {
+  dataSource: "live" | "snapshot";
+  status: string;
+  running: boolean;
+  intervalSeconds: number;
+  lastRunAt: string | null;
+  totalRuns: number;
+  matched: number;
+  externalFills: number;
+  orphanCanceled: number;
+  driftHealed: number;
+  lastError: string | null;
+}
+
+export interface V3SymbolProfile {
+  symbol: string;
+  chandelierAtrMult: number;
+  breakevenR: number;
+  trailingEntryOffsetPct: number;
+  source: string;
+}

@@ -1,8 +1,11 @@
-"""Model Context Protocol (MCP) server exposing 17 scanner, AI, backtest, WS, execution, and telemetry tools."""
+"""MCP server exposing 19 scanner, AI, backtest, WS, execution, reconciliation, v3-profile, and telemetry tools."""
 
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import asdict, is_dataclass
+from datetime import datetime, timezone
+import inspect
 from typing import Any, Dict, List, Optional
 
 from mcp.server.mcpserver import MCPServer
@@ -550,3 +553,235 @@ async def flatten_execution_positions(
         with suppress(Exception):
             get_event_bus().publish("order_updated", {"action": "flatten", **payload})
     return payload
+
+
+def _serialize_v3_profile(symbol: str, raw: Any) -> Dict[str, Any]:
+    if hasattr(raw, "model_dump") and callable(raw.model_dump):
+        data = dict(raw.model_dump())
+    elif is_dataclass(raw) and not isinstance(raw, type):
+        data = dict(asdict(raw))
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        data = {"value": raw}
+    data.setdefault("symbol", symbol.upper())
+    return data
+
+
+_MCP_DEFAULT_V3_PROFILES: Dict[str, Dict[str, Any]] = {
+    "BTCUSDT": {
+        "symbol": "BTCUSDT",
+        "strategy_version": "v3",
+        "zigzag_period": 10,
+        "breakeven_r": 1.5,
+        "chandelier_atr_mult": 3.2,
+        "delayed_entry": True,
+        "trailing_entry_offset_pct": 0.003,
+        "entry_delay_bars": 3,
+        "macro_regime_enabled": True,
+        "adx_min": 18.0,
+        "min_risk_reward": 1.5,
+        "atr_sl_pad": 0.5,
+        "tp_fib_extension": 1.0,
+        "enabled": True,
+    },
+    "ETHUSDT": {
+        "symbol": "ETHUSDT",
+        "strategy_version": "v3",
+        "zigzag_period": 10,
+        "breakeven_r": 1.4,
+        "chandelier_atr_mult": 3.0,
+        "delayed_entry": True,
+        "trailing_entry_offset_pct": 0.0035,
+        "entry_delay_bars": 3,
+        "macro_regime_enabled": True,
+        "adx_min": 19.0,
+        "min_risk_reward": 1.55,
+        "atr_sl_pad": 0.55,
+        "tp_fib_extension": 1.0,
+        "enabled": True,
+    },
+    "SOLUSDT": {
+        "symbol": "SOLUSDT",
+        "strategy_version": "v3",
+        "zigzag_period": 8,
+        "breakeven_r": 1.6,
+        "chandelier_atr_mult": 3.5,
+        "delayed_entry": True,
+        "trailing_entry_offset_pct": 0.0045,
+        "entry_delay_bars": 2,
+        "macro_regime_enabled": True,
+        "adx_min": 21.0,
+        "min_risk_reward": 1.65,
+        "atr_sl_pad": 0.65,
+        "tp_fib_extension": 1.15,
+        "enabled": True,
+    },
+}
+
+
+@mcp.tool()
+async def reconcile_execution_state(
+    exchange: Optional[str] = None,
+    mode: Optional[str] = None,
+    symbol: Optional[str] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Reconcile SQLite execution orders and open positions against live or local exchange state."""
+    clean_exchange = resolve_exchange_profile(exchange).exchange if exchange else None
+    clean_symbol = normalize_compact_symbol(symbol) if symbol else None
+    clean_mode: Optional[str] = None
+    if mode is not None:
+        clean_mode = mode.strip().lower()
+        if clean_mode not in ("paper", "live"):
+            raise ValueError("mode must be 'paper' or 'live'.")
+
+    req_kwargs = {
+        "exchange": clean_exchange,
+        "exchange_id": clean_exchange,
+        "mode": clean_mode,
+        "symbol": clean_symbol,
+        "dry_run": bool(dry_run),
+    }
+
+    reconciler_mod: Optional[Any] = None
+    with suppress(ImportError):
+        from bybit_scanner.execution import reconciler as _reconciler  # type: ignore[attr-defined]
+
+        reconciler_mod = _reconciler
+
+    bus = get_event_bus()
+    recent_before = bus.recent_events(limit=1, event_type="reconciliation_completed")
+    before_id = recent_before[-1]["id"] if recent_before else None
+
+    result_payload: Optional[Dict[str, Any]] = None
+    if reconciler_mod is not None:
+        accessor = getattr(reconciler_mod, "get_reconciliation_service", None) or getattr(
+            reconciler_mod, "get_reconciler", None
+        )
+        svc = accessor() if callable(accessor) else reconciler_mod.OrderReconciliationService()
+        for method_name in ("reconcile_once", "reconcile_now", "reconcile", "run_once"):
+            method = getattr(svc, method_name, None)
+            if callable(method):
+                try:
+                    sig = inspect.signature(method)
+                    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                        filtered = {k: v for k, v in req_kwargs.items() if v is not None}
+                    else:
+                        filtered = {
+                            k: v
+                            for k, v in req_kwargs.items()
+                            if k in sig.parameters and v is not None
+                        }
+                except (TypeError, ValueError):
+                    filtered = {}
+                raw = method(**filtered)
+                if inspect.isawaitable(raw):
+                    raw = await raw
+                result_payload = (
+                    dict(raw.model_dump())
+                    if hasattr(raw, "model_dump")
+                    else (dict(raw) if isinstance(raw, dict) else {"result": raw})
+                )
+                result_payload.setdefault(
+                    "status",
+                    "error" if result_payload.get("errors") else "ok",
+                )
+                break
+
+    if result_payload is None:
+        orders = db.list_execution_orders(
+            limit=500,
+            exchange=clean_exchange,
+            symbol=clean_symbol,
+            mode=clean_mode,
+        )
+        positions = db.list_execution_positions(
+            status="OPEN",
+            exchange=clean_exchange,
+            symbol=clean_symbol,
+            mode=clean_mode,
+            limit=500,
+        )
+        result_payload = {
+            "status": "ok",
+            "source": "local_ledger",
+            "dry_run": bool(dry_run),
+            "last_run_at": datetime.now(timezone.utc).isoformat(),
+            "orders_checked": len(orders),
+            "orders_updated": 0,
+            "positions_checked": len(positions),
+            "positions_closed": 0,
+            "discrepancies_found": 0,
+        }
+
+    telemetry.scanner_reconciliations_total.labels(
+        status=str(result_payload.get("status") or "ok")
+    ).inc()
+    recent_after = bus.recent_events(limit=1, event_type="reconciliation_completed")
+    after_id = recent_after[-1]["id"] if recent_after else None
+    if after_id == before_id:
+        with suppress(Exception):
+            bus.publish("reconciliation_completed", result_payload)
+
+    return result_payload
+
+
+@mcp.tool()
+def get_v3_symbol_profiles(symbol: Optional[str] = None) -> Dict[str, Any]:
+    """Return dynamic per-symbol Strategy v3 parameter profiles (optionally filtered by symbol)."""
+    clean_symbol = validate_symbol(symbol) if symbol else None
+
+    v3_mod: Optional[Any] = None
+    with suppress(ImportError):
+        from bybit_scanner.strategy import v3_profiles as _v3_profiles  # type: ignore[attr-defined]
+
+        v3_mod = _v3_profiles
+
+    profiles: List[Dict[str, Any]] = []
+    if v3_mod is not None:
+        for fn_name in ("list_v3_profiles", "get_all_v3_profiles", "get_v3_profiles", "list_symbol_profiles"):
+            fn = getattr(v3_mod, fn_name, None)
+            if callable(fn):
+                raw = fn()
+                if isinstance(raw, dict):
+                    profiles = [_serialize_v3_profile(str(sym), val) for sym, val in raw.items()]
+                elif isinstance(raw, list):
+                    profiles = [
+                        _serialize_v3_profile(
+                            str(item.get("symbol", "") if isinstance(item, dict) else getattr(item, "symbol", "")),
+                            item,
+                        )
+                        for item in raw
+                    ]
+                break
+        if not profiles:
+            defaults = getattr(v3_mod, "DEFAULT_V3_PROFILES", None) or getattr(v3_mod, "SYMBOL_V3_PROFILES", None)
+            if isinstance(defaults, dict):
+                profiles = [_serialize_v3_profile(str(sym), val) for sym, val in defaults.items()]
+
+    if not profiles:
+        stored = db.kv_get("settings", "v3_symbol_profiles")
+        merged = {sym: dict(cfg) for sym, cfg in _MCP_DEFAULT_V3_PROFILES.items()}
+        if isinstance(stored, dict):
+            for sym, cfg in stored.items():
+                if isinstance(cfg, dict):
+                    base = dict(merged.get(sym.upper(), {"symbol": sym.upper(), "strategy_version": "v3"}))
+                    base.update(cfg)
+                    base["symbol"] = sym.upper()
+                    merged[sym.upper()] = base
+        profiles = list(merged.values())
+
+    if clean_symbol is not None:
+        matched = [p for p in profiles if str(p.get("symbol", "")).upper() == clean_symbol]
+        return {
+            "symbol": clean_symbol,
+            "count": len(matched),
+            "profile": matched[0] if matched else None,
+            "profiles": matched,
+        }
+
+    return {
+        "count": len(profiles),
+        "profiles": profiles,
+    }

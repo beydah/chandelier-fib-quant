@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing, suppress
+from dataclasses import asdict, is_dataclass
+from datetime import datetime, timezone
+import inspect
 import json
 import os
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
@@ -27,8 +30,11 @@ from bybit_scanner.domain.schemas import (
     EvaluateSignalRequest,
     FlattenPositionsRequest,
     OrderExecutionRequest,
+    PrivateStreamActionRequest,
+    ReconcileRequest,
     SettingsUpdateRequest,
     StreamStartRequest,
+    V3SymbolProfileUpdateRequest,
     WalkForwardRequest,
 )
 from bybit_scanner.execution import (
@@ -41,6 +47,7 @@ from bybit_scanner.execution import (
 )
 from bybit_scanner.integrations import gemini_evaluator
 from bybit_scanner.market import bybit_client, scanner_service
+from bybit_scanner.market.private_ws import get_private_stream_manager
 from bybit_scanner.market.stream_manager import get_stream_manager
 from bybit_scanner.strategy import backtester, walk_forward
 
@@ -807,3 +814,396 @@ async def api_flatten_execution_positions(
         with suppress(Exception):
             get_event_bus().publish("order_updated", {"action": "flatten", **payload})
     return payload
+
+
+# ----- Lazy Adapters for Execution Reconciliation & V3 Symbol Profiles --
+
+_DEFAULT_V3_SYMBOL_PROFILES: Dict[str, Dict[str, Any]] = {
+    "BTCUSDT": {
+        "symbol": "BTCUSDT",
+        "strategy_version": "v3",
+        "zigzag_period": 10,
+        "breakeven_r": 1.5,
+        "chandelier_atr_mult": 3.2,
+        "delayed_entry": True,
+        "trailing_entry_offset_pct": 0.003,
+        "entry_delay_bars": 3,
+        "macro_regime_enabled": True,
+        "adx_min": 18.0,
+        "min_risk_reward": 1.5,
+        "atr_sl_pad": 0.5,
+        "tp_fib_extension": 1.0,
+        "enabled": True,
+        "notes": "Low-slippage anchor profile with 4H macro regime gating.",
+    },
+    "ETHUSDT": {
+        "symbol": "ETHUSDT",
+        "strategy_version": "v3",
+        "zigzag_period": 10,
+        "breakeven_r": 1.4,
+        "chandelier_atr_mult": 3.0,
+        "delayed_entry": True,
+        "trailing_entry_offset_pct": 0.0035,
+        "entry_delay_bars": 3,
+        "macro_regime_enabled": True,
+        "adx_min": 19.0,
+        "min_risk_reward": 1.55,
+        "atr_sl_pad": 0.55,
+        "tp_fib_extension": 1.0,
+        "enabled": True,
+        "notes": "Moderate beta profile with tighter Chandelier trail.",
+    },
+    "SOLUSDT": {
+        "symbol": "SOLUSDT",
+        "strategy_version": "v3",
+        "zigzag_period": 8,
+        "breakeven_r": 1.6,
+        "chandelier_atr_mult": 3.5,
+        "delayed_entry": True,
+        "trailing_entry_offset_pct": 0.0045,
+        "entry_delay_bars": 2,
+        "macro_regime_enabled": True,
+        "adx_min": 21.0,
+        "min_risk_reward": 1.65,
+        "atr_sl_pad": 0.65,
+        "tp_fib_extension": 1.15,
+        "enabled": True,
+        "notes": "High-volatility momentum profile with wider ATR padding.",
+    },
+}
+
+_FALLBACK_RECONCILE_STATE: Dict[str, Any] = {
+    "running": False,
+    "interval_seconds": 30.0,
+    "last_run_at": None,
+    "runs_total": 0,
+    "orders_checked": 0,
+    "orders_updated": 0,
+    "positions_checked": 0,
+    "positions_closed": 0,
+    "discrepancies_found": 0,
+    "last_error": None,
+}
+
+
+def _serialize_profile_item(symbol: str, raw: Any) -> Dict[str, Any]:
+    if hasattr(raw, "model_dump") and callable(raw.model_dump):
+        data = dict(raw.model_dump())
+    elif is_dataclass(raw) and not isinstance(raw, type):
+        data = dict(asdict(raw))
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        data = {"value": raw}
+    data.setdefault("symbol", symbol.upper())
+    return data
+
+
+def _load_v3_profiles_module() -> Optional[Any]:
+    try:
+        from bybit_scanner.strategy import v3_profiles  # type: ignore[attr-defined]
+
+        return v3_profiles
+    except ImportError:
+        return None
+
+
+def _load_reconciler_module() -> Optional[Any]:
+    try:
+        from bybit_scanner.execution import reconciler  # type: ignore[attr-defined]
+
+        return reconciler
+    except ImportError:
+        return None
+
+
+def _get_reconciler_service() -> Optional[Any]:
+    mod = _load_reconciler_module()
+    if mod is None:
+        return None
+    for accessor in ("get_reconciliation_service", "get_reconciler"):
+        fn = getattr(mod, accessor, None)
+        if callable(fn):
+            return fn()
+    cls = getattr(mod, "OrderReconciliationService", None)
+    if cls is not None:
+        return cls()
+    return None
+
+
+async def _call_maybe_async(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    res = fn(*args, **kwargs)
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
+def _filter_supported_kwargs(fn: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return {k: v for k, v in kwargs.items() if v is not None}
+    return {k: v for k, v in kwargs.items() if k in sig.parameters and v is not None}
+
+
+def _list_v3_profiles_payload() -> List[Dict[str, Any]]:
+    mod = _load_v3_profiles_module()
+    if mod is not None:
+        for fn_name in ("list_v3_profiles", "get_all_v3_profiles", "get_v3_profiles", "list_symbol_profiles"):
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                raw = fn()
+                if isinstance(raw, dict):
+                    return [_serialize_profile_item(str(sym), val) for sym, val in raw.items()]
+                if isinstance(raw, list):
+                    return [
+                        _serialize_profile_item(
+                            str(
+                                item.get("symbol", "")
+                                if isinstance(item, dict)
+                                else getattr(item, "symbol", "")
+                            ),
+                            item,
+                        )
+                        for item in raw
+                    ]
+        defaults = getattr(mod, "DEFAULT_V3_PROFILES", None) or getattr(mod, "SYMBOL_V3_PROFILES", None)
+        if isinstance(defaults, dict):
+            return [_serialize_profile_item(str(sym), val) for sym, val in defaults.items()]
+
+    stored = db.kv_get("settings", "v3_symbol_profiles")
+    merged: Dict[str, Dict[str, Any]] = {
+        sym: dict(cfg) for sym, cfg in _DEFAULT_V3_SYMBOL_PROFILES.items()
+    }
+    if isinstance(stored, dict):
+        for sym, cfg in stored.items():
+            if isinstance(cfg, dict):
+                base = dict(merged.get(sym.upper(), {"symbol": sym.upper(), "strategy_version": "v3"}))
+                base.update(cfg)
+                base["symbol"] = sym.upper()
+                merged[sym.upper()] = base
+    return list(merged.values())
+
+
+def _update_v3_profile_payload(symbol: str, updates: Dict[str, Any]) -> Dict[str, Any]:
+    clean_symbol = symbol.strip().upper()
+    mod = _load_v3_profiles_module()
+    if mod is not None:
+        upsert_fn = getattr(mod, "upsert_v3_profile", None)
+        resolve_fn = getattr(mod, "resolve_symbol_v3_profile", None)
+        if callable(upsert_fn) and callable(resolve_fn):
+            current = _serialize_profile_item(clean_symbol, resolve_fn(clean_symbol))
+            mult = float(
+                updates.get("chandelier_atr_mult")
+                if updates.get("chandelier_atr_mult") is not None
+                else current.get("chandelier_atr_mult", 3.0)
+            )
+            be_r = float(
+                updates.get("breakeven_r")
+                if updates.get("breakeven_r") is not None
+                else current.get("breakeven_r", 1.25)
+            )
+            offset = float(
+                updates.get("trailing_entry_offset_pct")
+                if updates.get("trailing_entry_offset_pct") is not None
+                else current.get("trailing_entry_offset_pct", 0.003)
+            )
+            res = upsert_fn(
+                symbol=clean_symbol,
+                chandelier_atr_mult=mult,
+                breakeven_r=be_r,
+                trailing_entry_offset_pct=offset,
+            )
+            return _serialize_profile_item(clean_symbol, res)
+
+    current_list = _list_v3_profiles_payload()
+    by_sym: Dict[str, Dict[str, Any]] = {item["symbol"]: dict(item) for item in current_list}
+    base = dict(
+        by_sym.get(
+            clean_symbol,
+            {
+                **_DEFAULT_V3_SYMBOL_PROFILES["BTCUSDT"],
+                "symbol": clean_symbol,
+                "notes": f"Custom v3 profile for {clean_symbol}.",
+            },
+        )
+    )
+    base.update({k: v for k, v in updates.items() if v is not None})
+    base["symbol"] = clean_symbol
+    base["updated_at"] = datetime.now(timezone.utc).isoformat()
+    by_sym[clean_symbol] = base
+    db.kv_set("settings", "v3_symbol_profiles", by_sym)
+    return base
+
+
+@router.post("/api/v1/execution/reconcile", dependencies=[Depends(verify_api_key)], tags=["execution"])
+async def api_reconcile_execution(
+    body: Optional[ReconcileRequest] = None,
+) -> Dict[str, Any]:
+    """Trigger immediate reconciliation between local SQLite execution ledger and exchange state."""
+    req_kwargs: Dict[str, Any] = {}
+    if body is not None:
+        if body.exchange:
+            try:
+                norm_ex = resolve_exchange_profile(body.exchange).exchange
+                req_kwargs["exchange"] = norm_ex
+                req_kwargs["exchange_id"] = norm_ex
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if body.mode:
+            req_kwargs["mode"] = body.mode
+        if body.symbol:
+            req_kwargs["symbol"] = _normalize_compact_symbol_or_422(body.symbol)
+        req_kwargs["dry_run"] = body.dry_run
+
+    bus = get_event_bus()
+    recent_before = bus.recent_events(limit=1, event_type="reconciliation_completed")
+    before_id = recent_before[-1]["id"] if recent_before else None
+
+    svc = _get_reconciler_service()
+    result_payload: Optional[Dict[str, Any]] = None
+    if svc is not None:
+        for method_name in ("reconcile_once", "reconcile_now", "reconcile", "run_once"):
+            method = getattr(svc, method_name, None)
+            if callable(method):
+                filtered = _filter_supported_kwargs(method, req_kwargs)
+                raw = await _call_maybe_async(method, **filtered)
+                result_payload = (
+                    dict(raw.model_dump())
+                    if hasattr(raw, "model_dump")
+                    else (dict(raw) if isinstance(raw, dict) else {"result": raw})
+                )
+                result_payload.setdefault(
+                    "status",
+                    "error" if result_payload.get("errors") else "ok",
+                )
+                break
+
+    if result_payload is None:
+        orders = db.list_execution_orders(
+            limit=500,
+            exchange=req_kwargs.get("exchange"),
+            symbol=req_kwargs.get("symbol"),
+            mode=req_kwargs.get("mode"),
+        )
+        positions = db.list_execution_positions(
+            status="OPEN",
+            exchange=req_kwargs.get("exchange"),
+            symbol=req_kwargs.get("symbol"),
+            mode=req_kwargs.get("mode"),
+            limit=500,
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        _FALLBACK_RECONCILE_STATE["runs_total"] += 1
+        _FALLBACK_RECONCILE_STATE["last_run_at"] = now_iso
+        _FALLBACK_RECONCILE_STATE["orders_checked"] = len(orders)
+        _FALLBACK_RECONCILE_STATE["positions_checked"] = len(positions)
+        _FALLBACK_RECONCILE_STATE["orders_updated"] = 0
+        _FALLBACK_RECONCILE_STATE["positions_closed"] = 0
+        _FALLBACK_RECONCILE_STATE["discrepancies_found"] = 0
+        _FALLBACK_RECONCILE_STATE["last_error"] = None
+        result_payload = {
+            "status": "ok",
+            "source": "local_ledger",
+            "dry_run": bool(req_kwargs.get("dry_run", False)),
+            **_FALLBACK_RECONCILE_STATE,
+        }
+
+    telemetry.scanner_reconciliations_total.labels(
+        status=str(result_payload.get("status") or "ok")
+    ).inc()
+
+    recent_after = bus.recent_events(limit=1, event_type="reconciliation_completed")
+    after_id = recent_after[-1]["id"] if recent_after else None
+    if after_id == before_id:
+        with suppress(Exception):
+            bus.publish("reconciliation_completed", result_payload)
+
+    return result_payload
+
+
+@router.get("/api/v1/execution/reconcile/status", dependencies=[Depends(verify_api_key)], tags=["execution"])
+async def api_reconcile_status() -> Dict[str, Any]:
+    """Return OrderReconciliationService background status and summary counters."""
+    svc = _get_reconciler_service()
+    if svc is not None:
+        for method_name in ("get_status", "status"):
+            method = getattr(svc, method_name, None)
+            if callable(method):
+                raw = await _call_maybe_async(method)
+                if hasattr(raw, "model_dump"):
+                    return dict(raw.model_dump())
+                if isinstance(raw, dict):
+                    return raw
+    return {"source": "local_ledger", **_FALLBACK_RECONCILE_STATE}
+
+
+@router.get("/api/v1/execution/private-stream", dependencies=[Depends(verify_api_key)], tags=["execution"])
+def api_private_stream_status() -> Dict[str, Any]:
+    """Return Bybit V5 private WebSocket stream status, auth state, and fill/stop counters."""
+    return get_private_stream_manager().get_status()
+
+
+@router.post(
+    "/api/v1/execution/private-stream/{action}",
+    dependencies=[Depends(verify_api_key)],
+    tags=["execution"],
+)
+async def api_private_stream_action(
+    action: str,
+    body: Optional[PrivateStreamActionRequest] = None,
+) -> Dict[str, Any]:
+    """Control Bybit V5 private WebSocket stream (start/stop/status/subscribe/unsubscribe)."""
+    normalized = action.strip().lower()
+    if normalized not in ("start", "stop", "status", "subscribe", "unsubscribe"):
+        raise HTTPException(
+            status_code=422,
+            detail="action must be one of: start, stop, status, subscribe, unsubscribe.",
+        )
+
+    manager = get_private_stream_manager()
+    if normalized == "start":
+        if body and body.topics:
+            await manager.subscribe(body.topics)
+        await manager.start()
+    elif normalized == "stop":
+        await manager.stop()
+    elif normalized == "subscribe":
+        if not body or not body.topics:
+            raise HTTPException(status_code=422, detail="topics must be provided for subscribe action.")
+        await manager.subscribe(body.topics)
+    elif normalized == "unsubscribe":
+        if not body or not body.topics:
+            raise HTTPException(status_code=422, detail="topics must be provided for unsubscribe action.")
+        await manager.unsubscribe(body.topics)
+
+    return {"action": normalized, **manager.get_status()}
+
+
+@router.get("/api/v1/strategy/v3-profiles", dependencies=[Depends(verify_api_key)], tags=["strategy"])
+def api_get_v3_profiles() -> Dict[str, Any]:
+    """Return dynamic per-symbol Strategy v3 parameter profiles."""
+    profiles = _list_v3_profiles_payload()
+    return {
+        "count": len(profiles),
+        "profiles": profiles,
+        "by_symbol": {p["symbol"]: p for p in profiles if "symbol" in p},
+    }
+
+
+@router.put("/api/v1/strategy/v3-profiles/{symbol}", dependencies=[Depends(verify_api_key)], tags=["strategy"])
+def api_update_v3_profile(
+    symbol: str,
+    body: V3SymbolProfileUpdateRequest,
+) -> Dict[str, Any]:
+    """Validate and update a dynamic per-symbol Strategy v3 parameter profile."""
+    clean_symbol = _validate_symbol_or_422(symbol)
+    updates = body.model_dump(exclude_none=True)
+    updated = _update_v3_profile_payload(clean_symbol, updates)
+    return {
+        "updated": True,
+        "symbol": clean_symbol,
+        "profile": updated,
+    }

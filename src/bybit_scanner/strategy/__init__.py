@@ -3,6 +3,7 @@
 from .backtester import (
     generate_synthetic_bybit_candles,
     resample_ohlcv_candles,
+    run_backtest,
     run_zigzag_fib_backtest,
     summarize_trades_and_equity,
 )
@@ -16,6 +17,15 @@ from .regime import (
     compute_adx,
     compute_macro_4h_regime,
     passes_regime_gate,
+)
+from .v3_profiles import (
+    DEFAULT_V3_PROFILES,
+    SymbolV3Profile,
+    list_v3_profiles,
+    normalize_v3_symbol,
+    reset_v3_profile,
+    resolve_symbol_v3_profile,
+    upsert_v3_profile,
 )
 from .walk_forward import (
     run_parameter_sensitivity_matrix,
@@ -41,6 +51,8 @@ from .zigzag_fib import (
 )
 
 __all__ = [
+    "DEFAULT_V3_PROFILES",
+    "SymbolV3Profile",
     "align_htf_biases_for_ltf",
     "align_macro_regimes_for_ltf",
     "calculate_fib_levels_long",
@@ -60,14 +72,20 @@ __all__ = [
     "evaluate_short_signal_v3",
     "evaluate_signals",
     "generate_synthetic_bybit_candles",
+    "list_v3_profiles",
     "normalize_candles",
+    "normalize_v3_symbol",
     "passes_mtf_filter",
     "passes_regime_gate",
     "resample_ohlcv_candles",
+    "reset_v3_profile",
+    "resolve_symbol_v3_profile",
+    "run_backtest",
     "run_parameter_sensitivity_matrix",
     "run_v3_finetune_grid",
     "run_walk_forward_suite",
     "run_walk_forward_validation",
     "run_zigzag_fib_backtest",
     "summarize_trades_and_equity",
+    "upsert_v3_profile",
 ]

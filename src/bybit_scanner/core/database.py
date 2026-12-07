@@ -291,6 +291,19 @@ def init_db(db_path: Optional[str] = None) -> None:
             "ON execution_positions (exchange, symbol)"
         )
 
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v3_profiles (
+                symbol TEXT PRIMARY KEY,
+                chandelier_atr_mult REAL NOT NULL,
+                breakeven_r REAL NOT NULL,
+                trailing_entry_offset_pct REAL NOT NULL,
+                source TEXT NOT NULL DEFAULT 'sqlite',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
         for key, value in DEFAULT_SETTINGS.items():
             cursor.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -970,6 +983,355 @@ def get_daily_realized_pnl_usd(
         orders_pnl = float(cursor.fetchone()[0] or 0.0)
 
     return round(positions_pnl + orders_pnl, 8)
+
+
+def _ensure_v3_profiles_schema(cursor: sqlite3.Cursor) -> None:
+    """Create the v3_profiles table if it does not yet exist in the active database."""
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS v3_profiles (
+            symbol TEXT PRIMARY KEY,
+            chandelier_atr_mult REAL NOT NULL,
+            breakeven_r REAL NOT NULL,
+            trailing_entry_offset_pct REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'sqlite',
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _row_to_v3_profile(row: sqlite3.Row) -> Dict[str, Any]:
+    """Convert a SQLite v3_profiles row into a dictionary."""
+    return {
+        "symbol": row["symbol"],
+        "chandelier_atr_mult": float(row["chandelier_atr_mult"]),
+        "breakeven_r": float(row["breakeven_r"]),
+        "trailing_entry_offset_pct": float(row["trailing_entry_offset_pct"]),
+        "source": str(row["source"] or "sqlite"),
+        "updated_at": row["updated_at"],
+    }
+
+
+def get_v3_profile(
+    symbol: str,
+    db_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fetch a persisted symbol-level v3 profile override from SQLite."""
+    norm_symbol = str(symbol or "").strip().upper()
+    if not norm_symbol:
+        return None
+    with closing(get_connection(db_path=db_path)) as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """
+                SELECT symbol, chandelier_atr_mult, breakeven_r,
+                       trailing_entry_offset_pct, source, updated_at
+                FROM v3_profiles
+                WHERE symbol = ?
+                """,
+                (norm_symbol,),
+            )
+            row = cursor.fetchone()
+        except sqlite3.OperationalError:
+            return None
+    return _row_to_v3_profile(row) if row is not None else None
+
+
+def list_v3_profiles_db(
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """List all persisted symbol-level v3 profile overrides from SQLite."""
+    with closing(get_connection(db_path=db_path)) as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """
+                SELECT symbol, chandelier_atr_mult, breakeven_r,
+                       trailing_entry_offset_pct, source, updated_at
+                FROM v3_profiles
+                ORDER BY symbol ASC
+                """
+            )
+            rows = cursor.fetchall()
+        except sqlite3.OperationalError:
+            return []
+    return [_row_to_v3_profile(row) for row in rows]
+
+
+def upsert_v3_profile(
+    symbol: str,
+    chandelier_atr_mult: float,
+    breakeven_r: float,
+    trailing_entry_offset_pct: float,
+    source: str = "sqlite",
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Insert or update a symbol-level v3 profile override atomically in SQLite."""
+    norm_symbol = str(symbol or "").strip().upper()
+    if not norm_symbol:
+        raise ValueError("symbol must not be empty")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    norm_source = str(source or "sqlite").strip() or "sqlite"
+
+    with write_transaction(db_path=db_path) as conn:
+        cursor = conn.cursor()
+        _ensure_v3_profiles_schema(cursor)
+        cursor.execute(
+            """
+            INSERT INTO v3_profiles (
+                symbol, chandelier_atr_mult, breakeven_r,
+                trailing_entry_offset_pct, source, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                chandelier_atr_mult = excluded.chandelier_atr_mult,
+                breakeven_r = excluded.breakeven_r,
+                trailing_entry_offset_pct = excluded.trailing_entry_offset_pct,
+                source = excluded.source,
+                updated_at = excluded.updated_at
+            """,
+            (
+                norm_symbol,
+                float(chandelier_atr_mult),
+                float(breakeven_r),
+                float(trailing_entry_offset_pct),
+                norm_source,
+                now_iso,
+            ),
+        )
+        cursor.execute(
+            """
+            SELECT symbol, chandelier_atr_mult, breakeven_r,
+                   trailing_entry_offset_pct, source, updated_at
+            FROM v3_profiles
+            WHERE symbol = ?
+            """,
+            (norm_symbol,),
+        )
+        row = cursor.fetchone()
+    return _row_to_v3_profile(row)
+
+
+def delete_v3_profile(
+    symbol: str,
+    db_path: Optional[str] = None,
+) -> bool:
+    """Delete a persisted symbol-level v3 profile override from SQLite."""
+    norm_symbol = str(symbol or "").strip().upper()
+    if not norm_symbol:
+        return False
+    with write_transaction(db_path=db_path) as conn:
+        cursor = conn.cursor()
+        _ensure_v3_profiles_schema(cursor)
+        cursor.execute("DELETE FROM v3_profiles WHERE symbol = ?", (norm_symbol,))
+        return cursor.rowcount > 0
+
+
+def apply_reconciliation_updates(
+    *,
+    order_upserts: Optional[List[Dict[str, Any]]] = None,
+    position_upserts: Optional[List[Dict[str, Any]]] = None,
+    position_closes: Optional[List[Dict[str, Any]]] = None,
+    db_path: Optional[str] = None,
+) -> Dict[str, int]:
+    """Atomically apply order and position reconciliation updates in a single WAL transaction."""
+    orders_list = list(order_upserts or [])
+    pos_upserts_list = list(position_upserts or [])
+    pos_closes_list = list(position_closes or [])
+
+    if not orders_list and not pos_upserts_list and not pos_closes_list:
+        return {"orders_updated": 0, "positions_upserted": 0, "positions_closed": 0}
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    orders_updated = 0
+    positions_upserted = 0
+    positions_closed = 0
+
+    with write_transaction(db_path=db_path) as conn:
+        cursor = conn.cursor()
+
+        for item in orders_list:
+            raw_resp = item.get("raw_response")
+            raw_json = (
+                json.dumps(raw_resp, ensure_ascii=False, default=str)
+                if raw_resp is not None
+                else None
+            )
+            pnl_val = _to_float_or_none(item.get("realized_pnl_usd"))
+            safe_pnl = pnl_val if pnl_val is not None else 0.0
+            created_ts = item.get("created_at") or now_iso
+            updated_ts = item.get("updated_at") or now_iso
+            cursor.execute(
+                """
+                INSERT INTO execution_orders (
+                    client_order_id, exchange_order_id, exchange, ccxt_exchange_id,
+                    market_type, mode, symbol, ccxt_symbol, direction, side, order_type,
+                    status, quantity, entry_price, executed_price, notional_usd,
+                    stop_loss, take_profit, leverage, sl_order_id, tp_order_id,
+                    realized_pnl_usd, reason, raw_response, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(client_order_id) DO UPDATE SET
+                    exchange_order_id = COALESCE(excluded.exchange_order_id, execution_orders.exchange_order_id),
+                    exchange = excluded.exchange,
+                    ccxt_exchange_id = COALESCE(excluded.ccxt_exchange_id, execution_orders.ccxt_exchange_id),
+                    market_type = excluded.market_type,
+                    mode = excluded.mode,
+                    symbol = excluded.symbol,
+                    ccxt_symbol = COALESCE(excluded.ccxt_symbol, execution_orders.ccxt_symbol),
+                    direction = excluded.direction,
+                    side = excluded.side,
+                    order_type = excluded.order_type,
+                    status = excluded.status,
+                    quantity = excluded.quantity,
+                    entry_price = COALESCE(excluded.entry_price, execution_orders.entry_price),
+                    executed_price = COALESCE(excluded.executed_price, execution_orders.executed_price),
+                    notional_usd = COALESCE(excluded.notional_usd, execution_orders.notional_usd),
+                    stop_loss = COALESCE(excluded.stop_loss, execution_orders.stop_loss),
+                    take_profit = COALESCE(excluded.take_profit, execution_orders.take_profit),
+                    leverage = COALESCE(excluded.leverage, execution_orders.leverage),
+                    sl_order_id = COALESCE(excluded.sl_order_id, execution_orders.sl_order_id),
+                    tp_order_id = COALESCE(excluded.tp_order_id, execution_orders.tp_order_id),
+                    realized_pnl_usd = excluded.realized_pnl_usd,
+                    reason = COALESCE(excluded.reason, execution_orders.reason),
+                    raw_response = COALESCE(excluded.raw_response, execution_orders.raw_response),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(item["client_order_id"]),
+                    item.get("exchange_order_id"),
+                    str(item["exchange"]).strip().lower(),
+                    item.get("ccxt_exchange_id"),
+                    str(item.get("market_type") or "swap").strip().lower(),
+                    str(item.get("mode") or "paper").strip().lower(),
+                    str(item["symbol"]).strip().upper(),
+                    item.get("ccxt_symbol"),
+                    str(item["direction"]).strip().upper(),
+                    str(item["side"]).strip().lower(),
+                    str(item.get("order_type") or "market").strip().lower(),
+                    str(item["status"]).strip().lower(),
+                    float(item["quantity"]),
+                    _to_float_or_none(item.get("entry_price")),
+                    _to_float_or_none(item.get("executed_price")),
+                    _to_float_or_none(item.get("notional_usd")),
+                    _to_float_or_none(item.get("stop_loss")),
+                    _to_float_or_none(item.get("take_profit")),
+                    int(item["leverage"]) if item.get("leverage") is not None else None,
+                    item.get("sl_order_id"),
+                    item.get("tp_order_id"),
+                    safe_pnl,
+                    item.get("reason"),
+                    raw_json,
+                    created_ts,
+                    updated_ts,
+                ),
+            )
+            orders_updated += 1
+
+        for pos in pos_upserts_list:
+            pnl_val = _to_float_or_none(pos.get("realized_pnl_usd"))
+            safe_pnl = pnl_val if pnl_val is not None else 0.0
+            opened_ts = pos.get("opened_at") or now_iso
+            updated_ts = pos.get("updated_at") or now_iso
+            cursor.execute(
+                """
+                INSERT INTO execution_positions (
+                    position_key, exchange, ccxt_exchange_id, market_type, mode,
+                    symbol, ccxt_symbol, direction, status, quantity, entry_price,
+                    notional_usd, stop_loss, take_profit, leverage, client_order_id,
+                    realized_pnl_usd, opened_at, closed_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(position_key) DO UPDATE SET
+                    exchange = excluded.exchange,
+                    ccxt_exchange_id = COALESCE(excluded.ccxt_exchange_id, execution_positions.ccxt_exchange_id),
+                    market_type = excluded.market_type,
+                    mode = excluded.mode,
+                    symbol = excluded.symbol,
+                    ccxt_symbol = COALESCE(excluded.ccxt_symbol, execution_positions.ccxt_symbol),
+                    direction = excluded.direction,
+                    status = excluded.status,
+                    quantity = excluded.quantity,
+                    entry_price = excluded.entry_price,
+                    notional_usd = excluded.notional_usd,
+                    stop_loss = COALESCE(excluded.stop_loss, execution_positions.stop_loss),
+                    take_profit = COALESCE(excluded.take_profit, execution_positions.take_profit),
+                    leverage = COALESCE(excluded.leverage, execution_positions.leverage),
+                    client_order_id = COALESCE(excluded.client_order_id, execution_positions.client_order_id),
+                    realized_pnl_usd = excluded.realized_pnl_usd,
+                    closed_at = excluded.closed_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(pos["position_key"]),
+                    str(pos["exchange"]).strip().lower(),
+                    pos.get("ccxt_exchange_id"),
+                    str(pos.get("market_type") or "swap").strip().lower(),
+                    str(pos.get("mode") or "paper").strip().lower(),
+                    str(pos["symbol"]).strip().upper(),
+                    pos.get("ccxt_symbol"),
+                    str(pos["direction"]).strip().upper(),
+                    str(pos.get("status") or "OPEN").strip().upper(),
+                    float(pos["quantity"]),
+                    float(pos["entry_price"]),
+                    float(pos["notional_usd"]),
+                    _to_float_or_none(pos.get("stop_loss")),
+                    _to_float_or_none(pos.get("take_profit")),
+                    int(pos["leverage"]) if pos.get("leverage") is not None else None,
+                    pos.get("client_order_id"),
+                    safe_pnl,
+                    opened_ts,
+                    pos.get("closed_at"),
+                    updated_ts,
+                ),
+            )
+            positions_upserted += 1
+
+        for close_item in pos_closes_list:
+            pkey = str(close_item["position_key"])
+            close_ts = close_item.get("closed_at") or now_iso
+            cursor.execute(
+                """
+                SELECT direction, quantity, entry_price, realized_pnl_usd
+                FROM execution_positions
+                WHERE position_key = ?
+                """,
+                (pkey,),
+            )
+            existing = cursor.fetchone()
+            if existing is None:
+                continue
+
+            computed_pnl = close_item.get("realized_pnl_usd")
+            if computed_pnl is None:
+                exit_px = close_item.get("exit_price")
+                if exit_px is not None:
+                    entry = float(existing["entry_price"])
+                    qty = float(existing["quantity"])
+                    if str(existing["direction"]).upper() == "SHORT":
+                        computed_pnl = (entry - float(exit_px)) * qty
+                    else:
+                        computed_pnl = (float(exit_px) - entry) * qty
+                else:
+                    computed_pnl = float(existing["realized_pnl_usd"] or 0.0)
+
+            cursor.execute(
+                """
+                UPDATE execution_positions
+                SET status = 'CLOSED',
+                    realized_pnl_usd = ?,
+                    closed_at = ?,
+                    updated_at = ?
+                WHERE position_key = ?
+                """,
+                (float(computed_pnl), close_ts, close_ts, pkey),
+            )
+            positions_closed += 1
+
+    return {
+        "orders_updated": orders_updated,
+        "positions_upserted": positions_upserted,
+        "positions_closed": positions_closed,
+    }
 
 
 init_db()

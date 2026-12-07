@@ -23,7 +23,8 @@ import pytest  # noqa: E402
 from bybit_scanner.core import config as core_config  # noqa: E402
 from bybit_scanner.core import database as db  # noqa: E402
 from bybit_scanner.execution import reset_execution_router  # noqa: E402
-from bybit_scanner.market import bybit_client, scanner_service, stream_manager  # noqa: E402
+from bybit_scanner.execution.reconciler import reset_reconciliation_service  # noqa: E402
+from bybit_scanner.market import bybit_client, private_ws, scanner_service, stream_manager  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -62,6 +63,8 @@ def isolated_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     bybit_client.reset_session()
     scanner_service.clear_signal_cooldowns()
     stream_manager.reset_stream_manager()
+    private_ws.reset_private_stream_manager()
+    reset_reconciliation_service()
     reset_execution_router()
     db.init_db(str(test_db))
 
@@ -73,5 +76,7 @@ def isolated_runtime_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     scanner_service.clear_signal_cooldowns()
     bybit_client.reset_session()
     stream_manager.reset_stream_manager()
+    private_ws.reset_private_stream_manager()
+    reset_reconciliation_service()
     reset_execution_router()
     core_config.clear_config_cache()

@@ -100,6 +100,26 @@ scanner_ws_warmup_bars_total = Counter(
     registry=REGISTRY,
 )
 
+scanner_private_ws_connected = Gauge(
+    "scanner_private_ws_connected",
+    "Whether the Bybit V5 private WebSocket stream is connected (1) or disconnected (0).",
+    registry=REGISTRY,
+)
+
+scanner_private_ws_events_total = Counter(
+    "scanner_private_ws_events_total",
+    "Total Bybit V5 private WebSocket order and execution events processed.",
+    labelnames=["event_type"],
+    registry=REGISTRY,
+)
+
+scanner_reconciliations_total = Counter(
+    "scanner_reconciliations_total",
+    "Total execution state reconciliation runs partitioned by outcome status.",
+    labelnames=["status"],
+    registry=REGISTRY,
+)
+
 _START_MONOTONIC = time.monotonic()
 _OTEL_LOCK = threading.Lock()
 _OTEL_INITIALIZED = False
@@ -227,6 +247,9 @@ _METRIC_UNITS: Dict[str, str] = {
     "scanner_orders_routed_total": "orders",
     "scanner_sse_clients_active": "clients",
     "scanner_ws_warmup_bars_total": "bars",
+    "scanner_private_ws_connected": "streams",
+    "scanner_private_ws_events_total": "events",
+    "scanner_reconciliations_total": "runs",
 }
 
 

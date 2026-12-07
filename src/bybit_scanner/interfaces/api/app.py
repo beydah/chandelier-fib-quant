@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
+import inspect
 import json
 import time
 from typing import Any, AsyncIterator
@@ -130,8 +132,48 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         db.init_db()
-        async with session_manager.run():
-            yield
+        reconciler_svc: Any = None
+        with suppress(ImportError):
+            from bybit_scanner.execution import reconciler as reconciler_mod  # type: ignore[attr-defined]
+
+            accessor = getattr(reconciler_mod, "get_reconciliation_service", None) or getattr(
+                reconciler_mod, "get_reconciler", None
+            )
+            if callable(accessor):
+                reconciler_svc = accessor()
+            else:
+                cls = getattr(reconciler_mod, "OrderReconciliationService", None)
+                if cls is not None:
+                    reconciler_svc = cls()
+
+        _app.state.reconciler = reconciler_svc
+        if reconciler_svc is not None:
+            start_fn = (
+                getattr(reconciler_svc, "start_background_loop", None)
+                or getattr(reconciler_svc, "start", None)
+                or getattr(reconciler_svc, "start_background", None)
+            )
+            if callable(start_fn):
+                with suppress(Exception):
+                    res = start_fn()
+                    if inspect.isawaitable(res):
+                        await res
+
+        try:
+            async with session_manager.run():
+                yield
+        finally:
+            if reconciler_svc is not None:
+                stop_fn = (
+                    getattr(reconciler_svc, "stop_background_loop", None)
+                    or getattr(reconciler_svc, "stop", None)
+                    or getattr(reconciler_svc, "stop_background", None)
+                )
+                if callable(stop_fn):
+                    with suppress(asyncio.CancelledError, Exception):
+                        res = stop_fn()
+                        if inspect.isawaitable(res):
+                            await res
 
     fastapi_app = FastAPI(
         title="Bybit ZigZag-Fibonacci Scanner Bot",

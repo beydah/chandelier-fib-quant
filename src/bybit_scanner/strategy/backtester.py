@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .mtf_confluence import align_htf_biases_for_ltf, passes_mtf_filter
 from .regime import align_macro_regimes_for_ltf, compute_adx, passes_regime_gate
+from .v3_profiles import SymbolV3Profile, resolve_symbol_v3_profile
 from .zigzag_fib import (
     compute_atr,
     compute_ema,
@@ -313,7 +314,7 @@ def run_zigzag_fib_backtest(
     breakeven_r: Optional[float] = None,
     chandelier_atr_mult: Optional[float] = None,
     delayed_entry: Optional[bool] = None,
-    trailing_entry_offset_pct: float = 0.003,
+    trailing_entry_offset_pct: Optional[float] = None,
     entry_delay_bars: int = 3,
     macro_regime_enabled: Optional[bool] = None,
     macro_candles: Optional[Any] = None,
@@ -321,6 +322,9 @@ def run_zigzag_fib_backtest(
     adx_min: float = 18.0,
     min_atr_pct: float = 0.0015,
     max_atr_pct: float = 0.08,
+    symbol: Optional[str] = None,
+    use_symbol_profile: bool = False,
+    db_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Run a fast O(N * W) causal, non-repainting ZigZag-Fibonacci backtest.
@@ -343,14 +347,41 @@ def run_zigzag_fib_backtest(
     if version not in ("v1", "v2", "v3"):
         raise ValueError(f"Unsupported strategy_version: {strategy_version!r}")
 
-    eff_breakeven_r = float(breakeven_r) if breakeven_r is not None else (1.5 if version == "v3" else 1.0)
+    resolved_profile: Optional[SymbolV3Profile] = None
+    if use_symbol_profile and version == "v3":
+        resolved_profile = resolve_symbol_v3_profile(symbol or "DEFAULT", db_path=db_path)
+
+    eff_breakeven_r = (
+        float(breakeven_r)
+        if breakeven_r is not None
+        else (
+            float(resolved_profile.breakeven_r)
+            if resolved_profile is not None
+            else (1.5 if version == "v3" else 1.0)
+        )
+    )
     eff_chandelier_mult = (
-        float(chandelier_atr_mult) if chandelier_atr_mult is not None else (3.2 if version == "v3" else 2.2)
+        float(chandelier_atr_mult)
+        if chandelier_atr_mult is not None
+        else (
+            float(resolved_profile.chandelier_atr_mult)
+            if resolved_profile is not None
+            else (3.2 if version == "v3" else 2.2)
+        )
     )
     eff_delayed_entry = bool(delayed_entry) if delayed_entry is not None else (version == "v3")
     eff_macro_regime_enabled = bool(macro_regime_enabled) if macro_regime_enabled is not None else (version == "v3")
     eff_delay_bars = max(1, int(entry_delay_bars))
-    eff_offset_pct = max(0.0, float(trailing_entry_offset_pct))
+    raw_offset = (
+        trailing_entry_offset_pct
+        if trailing_entry_offset_pct is not None
+        else (
+            resolved_profile.trailing_entry_offset_pct
+            if resolved_profile is not None
+            else 0.003
+        )
+    )
+    eff_offset_pct = max(0.0, float(raw_offset))
 
     opens, highs, lows, closes, _, timestamps = normalize_candles(candles)
     n_bars = len(closes)
@@ -373,8 +404,11 @@ def run_zigzag_fib_backtest(
                 "zigzag_period": int(zigzag_period),
                 "fee_bps": float(fee_bps),
                 "slippage_bps": float(slippage_bps),
+                "use_symbol_profile": bool(use_symbol_profile),
             }
         )
+        if resolved_profile is not None:
+            empty_summary["v3_profile"] = resolved_profile.to_dict()
         return empty_summary
 
     window_size = int(lookback_window) if lookback_window is not None else max(260, zigzag_period * 12)
@@ -885,6 +919,12 @@ def run_zigzag_fib_backtest(
             "zigzag_period": int(zigzag_period),
             "fee_bps": float(fee_bps),
             "slippage_bps": float(slippage_bps),
+            "use_symbol_profile": bool(use_symbol_profile),
         }
     )
+    if resolved_profile is not None:
+        result["v3_profile"] = resolved_profile.to_dict()
     return result
+
+
+run_backtest = run_zigzag_fib_backtest

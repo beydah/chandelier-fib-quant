@@ -24,6 +24,7 @@ from bybit_scanner.market import bybit_client
 from bybit_scanner.market.stream_manager import BybitPublicStreamManager, get_stream_manager
 from bybit_scanner.strategy.mtf_confluence import compute_htf_bias, passes_mtf_filter
 from bybit_scanner.strategy.regime import compute_macro_4h_regime, passes_regime_gate
+from bybit_scanner.strategy.v3_profiles import SymbolV3Profile, resolve_symbol_v3_profile
 from bybit_scanner.strategy.zigzag_fib import evaluate_signals, normalize_candles
 
 logger = logging.getLogger(__name__)
@@ -319,12 +320,18 @@ def scan_single_symbol(
     if trigger_source == "websocket":
         telemetry.scanner_ws_triggered_scans_total.inc()
 
+    v3_profile: Optional[SymbolV3Profile] = (
+        resolve_symbol_v3_profile(clean_symbol) if eff_version == "v3" else None
+    )
     evaluation = evaluate_signals(
         closes=closes,
         highs=highs,
         lows=lows,
         zigzag_period=eff_zigzag,
         strategy_version=eff_version,
+        trailing_entry_offset_pct=(
+            v3_profile.trailing_entry_offset_pct if v3_profile is not None else 0.003
+        ),
     )
     sig_dir = str(evaluation.get("signal") or "none").lower()
     if sig_dir not in ("long", "short"):
@@ -380,6 +387,8 @@ def scan_single_symbol(
     for extra_key in ("adx14", "atr_pct", "delayed_entry_trigger", "trailing_entry_offset_pct"):
         if extra_key in evaluation:
             signal_record[extra_key] = evaluation[extra_key]
+    if v3_profile is not None:
+        signal_record["v3_profile"] = v3_profile.to_dict()
 
     telemetry.scanner_signals_found_total.labels(direction=direction, period=resolved_period).inc()
 

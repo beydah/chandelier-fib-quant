@@ -20,11 +20,15 @@ import { TelemetryView } from "@/components/views/telemetry-view";
 import { fetchControlPlaneSnapshot } from "@/lib/api-client";
 import {
   INITIAL_CONTROL_PLANE_SNAPSHOT,
+  INITIAL_EXECUTION_STREAM_EVENTS,
   INSPECTOR_SNAPSHOTS,
   SUPPORTED_SYMBOLS,
 } from "@/lib/demo-data";
 import type {
   ControlPlaneSnapshot,
+  ExecutionStreamEvent,
+  ExecutionStreamEventType,
+  ReconciliationStatus,
   RoutedSignalDraft,
   ScannerSettings,
   SymbolTicker,
@@ -46,6 +50,11 @@ export function DashboardShell() {
   const [snapshot, setSnapshot] = React.useState<ControlPlaneSnapshot>(
     INITIAL_CONTROL_PLANE_SNAPSHOT
   );
+  const [executionEvents, setExecutionEvents] = React.useState<
+    ExecutionStreamEvent[]
+  >(INITIAL_EXECUTION_STREAM_EVENTS);
+  const [latestReconcile, setLatestReconcile] =
+    React.useState<Partial<ReconciliationStatus> | null>(null);
 
   React.useEffect(() => {
     const rootDark = document.documentElement.classList.contains("dark");
@@ -63,6 +72,110 @@ export function DashboardShell() {
     if (typeof window !== "undefined" && typeof EventSource !== "undefined") {
       eventSource = new EventSource("/api/v1/events/stream");
 
+      const toExecutionStreamEvent = (
+        eventType: ExecutionStreamEventType,
+        rawFrame: Record<string, unknown>
+      ): ExecutionStreamEvent => {
+        const inner =
+          rawFrame.data && typeof rawFrame.data === "object"
+            ? (rawFrame.data as Record<string, unknown>)
+            : rawFrame;
+        const symbol =
+          typeof inner.symbol === "string" && inner.symbol.length > 0
+            ? inner.symbol.toUpperCase()
+            : eventType === "reconciliation_completed"
+            ? "ALL"
+            : "BTCUSDT";
+        const execPrice =
+          typeof inner.exec_price === "number"
+            ? inner.exec_price
+            : typeof inner.executed_price === "number"
+            ? inner.executed_price
+            : null;
+        const execQty =
+          typeof inner.exec_qty === "number"
+            ? inner.exec_qty
+            : typeof inner.quantity === "number"
+            ? inner.quantity
+            : null;
+        const closedPnl =
+          typeof inner.closed_pnl === "number"
+            ? inner.closed_pnl
+            : typeof inner.realized_pnl_usd === "number"
+            ? inner.realized_pnl_usd
+            : null;
+        const stopOrderType =
+          typeof inner.stop_order_type === "string" && inner.stop_order_type
+            ? inner.stop_order_type
+            : null;
+        const orderStatus =
+          typeof inner.order_status === "string" && inner.order_status
+            ? inner.order_status
+            : typeof inner.status === "string"
+            ? inner.status
+            : null;
+
+        let message = "";
+        if (eventType === "reconciliation_completed") {
+          const matched = Number(inner.matched ?? 0);
+          const externalFills = Number(inner.external_fills ?? 0);
+          const orphanCanceled = Number(inner.orphan_canceled ?? 0);
+          const driftHealed = Number(inner.drift_healed ?? 0);
+          message = `Matched ${matched} · ${externalFills} external fills · ${orphanCanceled} orphan canceled · ${driftHealed} drift healed`;
+        } else if (eventType === "stop_triggered") {
+          const triggerLabel = stopOrderType || "Stop";
+          message = `${triggerLabel} triggered for ${symbol}${
+            execPrice !== null ? ` @ $${execPrice.toLocaleString("en-US")}` : ""
+          }`;
+        } else if (eventType === "order_filled") {
+          message = `Filled ${execQty !== null ? `${execQty} ` : ""}${symbol}${
+            execPrice !== null ? ` @ $${execPrice.toLocaleString("en-US")}` : ""
+          }`;
+        } else {
+          message = `Order ${orderStatus || "updated"} on ${symbol}`;
+        }
+
+        return {
+          id:
+            typeof rawFrame.id === "string" && rawFrame.id
+              ? rawFrame.id
+              : `sse-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+          eventType,
+          symbol,
+          orderId:
+            typeof inner.order_id === "string"
+              ? inner.order_id
+              : typeof inner.exchange_order_id === "string"
+              ? inner.exchange_order_id
+              : null,
+          clientOrderId:
+            typeof inner.client_order_id === "string"
+              ? inner.client_order_id
+              : null,
+          side: typeof inner.side === "string" ? inner.side : null,
+          orderStatus,
+          stopOrderType,
+          execPrice,
+          execQty,
+          closedPnl,
+          matchedOrder: Boolean(inner.matched_order),
+          timestamp:
+            typeof rawFrame.timestamp === "string"
+              ? rawFrame.timestamp
+              : typeof inner.timestamp === "string"
+              ? inner.timestamp
+              : new Date().toISOString(),
+          message,
+        };
+      };
+
+      const pushExecutionEvent = (evt: ExecutionStreamEvent) => {
+        setExecutionEvents((prev) => {
+          const filtered = prev.filter((item) => item.id !== evt.id);
+          return [evt, ...filtered].slice(0, 50);
+        });
+      };
+
       const handleSnapshotEvent = (event: MessageEvent) => {
         if (!active || !event.data) return;
         try {
@@ -72,6 +185,7 @@ export function DashboardShell() {
             signals?: ControlPlaneSnapshot["signals"];
             stream?: Partial<ControlPlaneSnapshot["stream"]>;
             telemetry?: Partial<ControlPlaneSnapshot["telemetry"]>;
+            recent_events?: Array<Record<string, unknown>>;
           };
           const incomingSource =
             payload.dataSource === "live" ? "live" : "snapshot";
@@ -93,12 +207,92 @@ export function DashboardShell() {
               ? { ...prev.telemetry, ...payload.telemetry }
               : prev.telemetry,
           }));
+          if (Array.isArray(payload.recent_events)) {
+            const relevant = payload.recent_events
+              .filter((item) => {
+                const name = String(item.event ?? item.type ?? "");
+                return (
+                  name === "order_filled" ||
+                  name === "stop_triggered" ||
+                  name === "order_updated" ||
+                  name === "reconciliation_completed"
+                );
+              })
+              .map((item) =>
+                toExecutionStreamEvent(
+                  String(item.event ?? item.type) as ExecutionStreamEventType,
+                  item
+                )
+              )
+              .reverse();
+            if (relevant.length > 0) {
+              setExecutionEvents(relevant.slice(0, 50));
+            }
+          }
         } catch {
           // Ignore malformed SSE frames
         }
       };
 
+      const registerExecutionEventListener = (
+        eventType: ExecutionStreamEventType
+      ) => {
+        eventSource?.addEventListener(eventType, (event: MessageEvent) => {
+          if (!active || !event.data) return;
+          try {
+            const rawFrame = JSON.parse(event.data) as Record<string, unknown>;
+            const parsed = toExecutionStreamEvent(eventType, rawFrame);
+            pushExecutionEvent(parsed);
+            setSseMode("live");
+
+            if (eventType === "reconciliation_completed") {
+              const inner =
+                rawFrame.data && typeof rawFrame.data === "object"
+                  ? (rawFrame.data as Record<string, unknown>)
+                  : rawFrame;
+              setLatestReconcile({
+                dataSource: "live",
+                status:
+                  typeof inner.status === "string" ? inner.status : "ok",
+                lastRunAt:
+                  typeof inner.checked_at === "string"
+                    ? inner.checked_at
+                    : typeof inner.last_run_at === "string"
+                    ? inner.last_run_at
+                    : parsed.timestamp,
+                totalRuns:
+                  typeof inner.total_runs === "number"
+                    ? inner.total_runs
+                    : undefined,
+                matched:
+                  typeof inner.matched === "number"
+                    ? inner.matched
+                    : undefined,
+                externalFills:
+                  typeof inner.external_fills === "number"
+                    ? inner.external_fills
+                    : undefined,
+                orphanCanceled:
+                  typeof inner.orphan_canceled === "number"
+                    ? inner.orphan_canceled
+                    : undefined,
+                driftHealed:
+                  typeof inner.drift_healed === "number"
+                    ? inner.drift_healed
+                    : undefined,
+              });
+            }
+          } catch {
+            // Ignore malformed SSE frames
+          }
+        });
+      };
+
       eventSource.addEventListener("snapshot", handleSnapshotEvent);
+      registerExecutionEventListener("order_filled");
+      registerExecutionEventListener("stop_triggered");
+      registerExecutionEventListener("order_updated");
+      registerExecutionEventListener("reconciliation_completed");
       eventSource.onmessage = handleSnapshotEvent;
       eventSource.onerror = () => {
         if (active) {
@@ -496,6 +690,13 @@ export function DashboardShell() {
             <ExecutionView
               routedSignal={routedSignal}
               onClearRoutedSignal={() => setRoutedSignal(null)}
+              executionEvents={executionEvents}
+              latestReconcile={latestReconcile}
+              onExecutionEvent={(evt) =>
+                setExecutionEvents((prev) =>
+                  [evt, ...prev.filter((item) => item.id !== evt.id)].slice(0, 50)
+                )
+              }
             />
           ) : null}
         </main>

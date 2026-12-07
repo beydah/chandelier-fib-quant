@@ -222,3 +222,43 @@ class FlattenPositionsRequest(BaseModel):
     symbol: Optional[str] = None
     mode: Optional[Literal["paper", "live"]] = None
     exit_price: Optional[float] = Field(default=None, gt=0)
+
+
+class ReconcileRequest(BaseModel):
+    """Optional scope filters for triggering execution state reconciliation."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    exchange: Optional[str] = None
+    mode: Optional[Literal["paper", "live"]] = None
+    symbol: Optional[str] = None
+    dry_run: bool = False
+
+
+class PrivateStreamActionRequest(BaseModel):
+    """Optional payload for controlling the Bybit V5 private WebSocket stream."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    topics: Optional[List[str]] = None
+    testnet: Optional[bool] = None
+
+
+class V3SymbolProfileUpdateRequest(BaseModel):
+    """Payload for updating dynamic per-symbol Strategy v3 tuning parameters."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    zigzag_period: Optional[int] = Field(default=None, ge=2, le=100)
+    breakeven_r: Optional[float] = Field(default=None, ge=0.0, le=20.0)
+    chandelier_atr_mult: Optional[float] = Field(default=None, gt=0.0, le=20.0)
+    delayed_entry: Optional[bool] = None
+    trailing_entry_offset_pct: Optional[float] = Field(default=None, ge=0.0, le=10.0)
+    entry_delay_bars: Optional[int] = Field(default=None, ge=0, le=50)
+    macro_regime_enabled: Optional[bool] = None
+    adx_min: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    min_risk_reward: Optional[float] = Field(default=None, ge=0.5, le=20.0)
+    atr_sl_pad: Optional[float] = Field(default=None, ge=0.0, le=10.0)
+    tp_fib_extension: Optional[float] = Field(default=None, gt=0.0, le=10.0)
+    enabled: Optional[bool] = None
+    notes: Optional[str] = Field(default=None, max_length=256)

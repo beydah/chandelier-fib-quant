@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeftRight,
   CheckCircle2,
@@ -9,9 +10,12 @@ import {
   Layers,
   Loader2,
   Lock,
+  Radio,
   RefreshCw,
+  Save,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   XCircle,
 } from "lucide-react";
@@ -35,25 +39,45 @@ import {
 } from "@/components/ui/table";
 import {
   cancelExecutionOrder,
+  controlPrivateStream,
   fetchExecutionSnapshot,
+  fetchPrivateStreamStatus,
+  fetchReconciliationStatus,
+  fetchV3SymbolProfiles,
   flattenExecutionPositions,
   submitExecutionOrder,
+  triggerExecutionReconcile,
+  updateV3SymbolProfile,
 } from "@/lib/api-client";
-import { INITIAL_EXECUTION_STATUS } from "@/lib/demo-data";
+import {
+  INITIAL_EXECUTION_STATUS,
+  INITIAL_EXECUTION_STREAM_EVENTS,
+  INITIAL_PRIVATE_STREAM_STATUS,
+  INITIAL_RECONCILIATION_STATUS,
+  INITIAL_V3_SYMBOL_PROFILES,
+} from "@/lib/demo-data";
 import type {
   ExecutionMarketType,
   ExecutionOrder,
   ExecutionOrderStatus,
   ExecutionPosition,
   ExecutionStatus,
+  ExecutionStreamEvent,
+  ExecutionStreamEventType,
+  PrivateStreamStatus,
+  ReconciliationStatus,
   RoutedSignalDraft,
   SignalDirection,
+  V3SymbolProfile,
 } from "@/lib/types";
 import { cn, formatPrice } from "@/lib/utils";
 
 interface ExecutionViewProps {
   routedSignal?: RoutedSignalDraft | null;
   onClearRoutedSignal?: () => void;
+  executionEvents?: ExecutionStreamEvent[];
+  latestReconcile?: Partial<ReconciliationStatus> | null;
+  onExecutionEvent?: (event: ExecutionStreamEvent) => void;
 }
 
 function generateClientOrderId(): string {
@@ -76,14 +100,59 @@ function orderStatusBadgeVariant(
   }
 }
 
+function streamEventBadgeVariant(
+  eventType: ExecutionStreamEventType
+): "long" | "short" | "warning" | "outline" {
+  switch (eventType) {
+    case "order_filled":
+      return "long";
+    case "stop_triggered":
+      return "short";
+    case "order_updated":
+      return "warning";
+    case "reconciliation_completed":
+      return "outline";
+  }
+}
+
+function streamEventLabel(eventType: ExecutionStreamEventType): string {
+  switch (eventType) {
+    case "order_filled":
+      return "FILLED";
+    case "stop_triggered":
+      return "STOP";
+    case "order_updated":
+      return "UPDATED";
+    case "reconciliation_completed":
+      return "RECONCILED";
+  }
+}
+
 export function ExecutionView({
   routedSignal,
   onClearRoutedSignal,
+  executionEvents,
+  latestReconcile,
+  onExecutionEvent,
 }: ExecutionViewProps) {
   const [execution, setExecution] = React.useState<ExecutionStatus>(
     INITIAL_EXECUTION_STATUS
   );
   const [loadingSnapshot, setLoadingSnapshot] = React.useState(true);
+  const [privateStream, setPrivateStream] = React.useState<PrivateStreamStatus>(
+    INITIAL_PRIVATE_STREAM_STATUS
+  );
+  const [reconciliation, setReconciliation] =
+    React.useState<ReconciliationStatus>(INITIAL_RECONCILIATION_STATUS);
+  const [v3Profiles, setV3Profiles] = React.useState<V3SymbolProfile[]>(
+    INITIAL_V3_SYMBOL_PROFILES
+  );
+  const [reconciling, setReconciling] = React.useState(false);
+  const [togglingPrivateWs, setTogglingPrivateWs] = React.useState(false);
+  const [savingProfileSymbol, setSavingProfileSymbol] = React.useState<
+    string | null
+  >(null);
+  const [profileNotice, setProfileNotice] = React.useState<string | null>(null);
 
   const [selectedExchange, setSelectedExchange] = React.useState<string>("bybit");
   const [customExchangeInput, setCustomExchangeInput] = React.useState<string>("");
@@ -126,16 +195,30 @@ export function ExecutionView({
   const ticketErrorId = React.useId();
 
   const refreshExecution = React.useCallback(async () => {
-    const next = await fetchExecutionSnapshot();
+    const [next, nextPrivate, nextRecon] = await Promise.all([
+      fetchExecutionSnapshot(),
+      fetchPrivateStreamStatus(),
+      fetchReconciliationStatus(),
+    ]);
     setExecution(next);
+    setPrivateStream(nextPrivate);
+    setReconciliation(nextRecon);
     setLoadingSnapshot(false);
   }, []);
 
   React.useEffect(() => {
     let active = true;
-    fetchExecutionSnapshot().then((next) => {
+    Promise.all([
+      fetchExecutionSnapshot(),
+      fetchPrivateStreamStatus(),
+      fetchReconciliationStatus(),
+      fetchV3SymbolProfiles(),
+    ]).then(([next, nextPrivate, nextRecon, nextProfiles]) => {
       if (active) {
         setExecution(next);
+        setPrivateStream(nextPrivate);
+        setReconciliation(nextRecon);
+        setV3Profiles(nextProfiles);
         setLoadingSnapshot(false);
       }
     });
@@ -143,6 +226,14 @@ export function ExecutionView({
       active = false;
     };
   }, []);
+
+  React.useEffect(() => {
+    if (!latestReconcile) return;
+    setReconciliation((prev) => ({
+      ...prev,
+      ...latestReconcile,
+    }));
+  }, [latestReconcile]);
 
   // Pre-populate ticket when a signal is routed from ScannerView
   React.useEffect(() => {
@@ -361,6 +452,88 @@ export function ExecutionView({
       setFlattening(false);
     }
   }
+
+  async function handleReconcileNow() {
+    setReconciling(true);
+    try {
+      const summary = await triggerExecutionReconcile();
+      setReconciliation(summary);
+      if (summary.dataSource === "snapshot" && onExecutionEvent) {
+        onExecutionEvent({
+          id: `recon-${Date.now()}`,
+          eventType: "reconciliation_completed",
+          symbol: "ALL",
+          orderId: null,
+          clientOrderId: null,
+          side: null,
+          orderStatus: summary.status,
+          stopOrderType: null,
+          execPrice: null,
+          execQty: null,
+          closedPnl: null,
+          matchedOrder: false,
+          timestamp: summary.lastRunAt || new Date().toISOString(),
+          message: `Matched ${summary.matched} · ${summary.externalFills} external fills · ${summary.orphanCanceled} orphan canceled · ${summary.driftHealed} drift healed`,
+        });
+      }
+      await refreshExecution();
+      setFeedback({
+        kind: "info",
+        text: `Reconciliation complete: ${summary.matched} matched, ${summary.externalFills} external fills, ${summary.orphanCanceled} orphan canceled, ${summary.driftHealed} drift healed.`,
+      });
+    } finally {
+      setReconciling(false);
+    }
+  }
+
+  async function handleTogglePrivateStream() {
+    setTogglingPrivateWs(true);
+    try {
+      const action = privateStream.connected ? "stop" : "start";
+      const next = await controlPrivateStream(action);
+      setPrivateStream(next);
+      setFeedback({
+        kind: next.lastError ? "error" : "info",
+        text: next.lastError
+          ? `Private WS: ${next.lastError}`
+          : `Private WS ${next.state.toLowerCase()} (${next.endpoint}).`,
+      });
+    } finally {
+      setTogglingPrivateWs(false);
+    }
+  }
+
+  function updateLocalProfileField<K extends keyof V3SymbolProfile>(
+    symbolKey: string,
+    field: K,
+    value: V3SymbolProfile[K]
+  ) {
+    setV3Profiles((prev) =>
+      prev.map((item) =>
+        item.symbol === symbolKey ? { ...item, [field]: value } : item
+      )
+    );
+  }
+
+  async function handleSaveV3Profile(profile: V3SymbolProfile) {
+    setSavingProfileSymbol(profile.symbol);
+    setProfileNotice(null);
+    try {
+      const updated = await updateV3SymbolProfile(profile.symbol, {
+        breakevenR: profile.breakevenR,
+        chandelierAtrMult: profile.chandelierAtrMult,
+        trailingEntryOffsetPct: profile.trailingEntryOffsetPct,
+      });
+      setV3Profiles((prev) =>
+        prev.map((item) => (item.symbol === updated.symbol ? updated : item))
+      );
+      setProfileNotice(`Saved v3 tuning profile for ${updated.symbol} (${updated.source}).`);
+    } finally {
+      setSavingProfileSymbol(null);
+    }
+  }
+
+  const liveEvents = executionEvents ?? INITIAL_EXECUTION_STREAM_EVENTS;
 
   const filteredOrders = React.useMemo(() => {
     if (ledgerFilter === "ALL") return execution.recentOrders;
@@ -1257,6 +1430,326 @@ export function ExecutionView({
           )}
         </CardContent>
       </Card>
+
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        <Card className="xl:col-span-6" data-testid="card-live-reconcile-stream">
+          <CardHeader className="flex flex-col gap-3 border-b border-border pb-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle className="flex items-center gap-1.5">
+                <Radio className="h-4 w-4 text-emerald-500" aria-hidden="true" />
+                <span>Live Fill &amp; Reconciliation Stream</span>
+              </CardTitle>
+              <CardDescription className="font-mono text-[11px]">
+                {privateStream.endpoint} · topics: {privateStream.subscribedTopics.join(", ")}
+              </CardDescription>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                variant={
+                  privateStream.state === "CONNECTED"
+                    ? "long"
+                    : privateStream.state === "RECONNECTING"
+                    ? "warning"
+                    : "outline"
+                }
+                data-testid="private-ws-status-badge"
+              >
+                {privateStream.state}
+                {privateStream.authenticated ? " · AUTH" : ""}
+              </Badge>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="btn-private-ws-toggle"
+                disabled={togglingPrivateWs}
+                onClick={handleTogglePrivateStream}
+              >
+                {togglingPrivateWs ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Activity className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{privateStream.connected ? "Stop WS" : "Start WS"}</span>
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                data-testid="btn-reconcile-now"
+                disabled={reconciling}
+                onClick={handleReconcileNow}
+              >
+                {reconciling ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                )}
+                <span>{reconciling ? "Reconciling..." : "Reconcile Now"}</span>
+              </Button>
+            </div>
+          </CardHeader>
+
+          <CardContent className="space-y-4 pt-4">
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="rounded-md border border-border bg-background/60 p-2.5">
+                <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                  Reconcile Runs
+                </div>
+                <div
+                  data-testid="reconcile-runs-total"
+                  className="mt-1 font-mono text-sm font-semibold tabular-nums-data"
+                >
+                  {reconciliation.totalRuns}
+                </div>
+              </div>
+              <div className="rounded-md border border-border bg-background/60 p-2.5">
+                <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                  Matched / Ext Fills
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold tabular-nums-data">
+                  {reconciliation.matched} / {reconciliation.externalFills}
+                </div>
+              </div>
+              <div className="rounded-md border border-border bg-background/60 p-2.5">
+                <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                  Orphan / Drift Healed
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold tabular-nums-data">
+                  {reconciliation.orphanCanceled} / {reconciliation.driftHealed}
+                </div>
+              </div>
+              <div className="rounded-md border border-border bg-background/60 p-2.5">
+                <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                  Fills / Stops
+                </div>
+                <div className="mt-1 font-mono text-sm font-semibold tabular-nums-data">
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    {privateStream.fillsReceived}
+                  </span>{" "}
+                  /{" "}
+                  <span className="text-rose-600 dark:text-rose-400">
+                    {privateStream.stopsTriggered}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span>
+                Loop:{" "}
+                <strong className="font-mono text-foreground">
+                  {reconciliation.running ? "ACTIVE" : "IDLE"}
+                </strong>{" "}
+                · Dedup Dropped:{" "}
+                <strong className="font-mono text-foreground">
+                  {privateStream.dedupDropped}
+                </strong>
+              </span>
+              <span className="font-mono">
+                Last Sync:{" "}
+                {reconciliation.lastRunAt
+                  ? reconciliation.lastRunAt.replace("T", " ").slice(0, 19)
+                  : "Never"}
+              </span>
+            </div>
+
+            <Separator />
+
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-muted-foreground">
+                Live Order Fills, Stop Triggers &amp; Reconciliation Feed
+              </div>
+              <div
+                data-testid="live-fill-stop-events"
+                className="max-h-64 space-y-2 overflow-y-auto pr-1"
+              >
+                {liveEvents.length === 0 ? (
+                  <div className="rounded-md border border-dashed border-border px-3 py-6 text-center text-xs text-muted-foreground">
+                    Waiting for live SSE order_filled, stop_triggered, or reconciliation_completed events.
+                  </div>
+                ) : (
+                  liveEvents.slice(0, 12).map((evt) => (
+                    <div
+                      key={evt.id}
+                      className="flex items-start justify-between gap-2 rounded-md border border-border bg-background/50 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant={streamEventBadgeVariant(evt.eventType)}>
+                            {streamEventLabel(evt.eventType)}
+                          </Badge>
+                          <span className="font-mono font-semibold text-foreground">
+                            {evt.symbol}
+                          </span>
+                          {evt.clientOrderId ? (
+                            <span className="truncate font-mono text-[10px] text-muted-foreground">
+                              {evt.clientOrderId}
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          {evt.message}
+                        </div>
+                      </div>
+                      <div className="shrink-0 text-right font-mono text-[10px] text-muted-foreground tabular-nums-data">
+                        <div>{evt.timestamp.replace("T", " ").slice(11, 19)} UTC</div>
+                        {evt.closedPnl !== null ? (
+                          <div
+                            className={cn(
+                              "font-semibold",
+                              evt.closedPnl >= 0
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : "text-rose-600 dark:text-rose-400"
+                            )}
+                          >
+                            {evt.closedPnl >= 0 ? "+" : "-"}$
+                            {Math.abs(evt.closedPnl).toFixed(2)}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="xl:col-span-6" data-testid="card-v3-profiles">
+          <CardHeader className="flex flex-col gap-2 border-b border-border pb-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <CardTitle className="flex items-center gap-1.5">
+                <SlidersHorizontal className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+                <span>Dynamic Symbol v3 Profiles</span>
+              </CardTitle>
+              <CardDescription>
+                Per-symbol Strategy v3 thresholds (BTCUSDT, ETHUSDT, SOLUSDT) synced with /api/v1/strategy/v3-profiles.
+              </CardDescription>
+            </div>
+            <Badge variant="outline" className="font-mono">
+              {v3Profiles.length} Profiles
+            </Badge>
+          </CardHeader>
+
+          <CardContent className="px-0 pb-0">
+            <Table
+              responsiveStack
+              containerLabel="Dynamic Symbol v3 Profiles"
+            >
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead>Symbol</TableHead>
+                  <TableHead className="text-right">Chandelier ATR</TableHead>
+                  <TableHead className="text-right">Breakeven (R)</TableHead>
+                  <TableHead className="text-right">Entry Offset %</TableHead>
+                  <TableHead>Source</TableHead>
+                  <TableHead className="text-right">Action</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {v3Profiles.map((profile) => {
+                  const isSaving = savingProfileSymbol === profile.symbol;
+                  return (
+                    <TableRow key={profile.symbol}>
+                      <th
+                        scope="row"
+                        className="px-3 py-2.5 text-left font-mono text-xs font-semibold whitespace-nowrap"
+                      >
+                        {profile.symbol}
+                      </th>
+                      <TableCell data-label="Chandelier ATR" className="text-right">
+                        <input
+                          type="number"
+                          min={0.5}
+                          max={20}
+                          step="0.1"
+                          aria-label={`${profile.symbol} Chandelier ATR multiplier`}
+                          value={profile.chandelierAtrMult}
+                          onChange={(e) =>
+                            updateLocalProfileField(
+                              profile.symbol,
+                              "chandelierAtrMult",
+                              Math.max(0.5, Number(e.target.value) || 1.0)
+                            )
+                          }
+                          className="h-7 w-16 rounded border border-input bg-background px-1.5 text-right font-mono text-xs tabular-nums-data"
+                        />
+                      </TableCell>
+                      <TableCell data-label="Breakeven (R)" className="text-right">
+                        <input
+                          type="number"
+                          min={0}
+                          max={20}
+                          step="0.1"
+                          aria-label={`${profile.symbol} Breakeven R`}
+                          value={profile.breakevenR}
+                          onChange={(e) =>
+                            updateLocalProfileField(
+                              profile.symbol,
+                              "breakevenR",
+                              Math.max(0, Number(e.target.value) || 0)
+                            )
+                          }
+                          className="h-7 w-16 rounded border border-input bg-background px-1.5 text-right font-mono text-xs tabular-nums-data"
+                        />
+                      </TableCell>
+                      <TableCell data-label="Entry Offset %" className="text-right">
+                        <input
+                          type="number"
+                          min={0}
+                          max={0.1}
+                          step="0.0005"
+                          aria-label={`${profile.symbol} trailing entry offset`}
+                          value={profile.trailingEntryOffsetPct}
+                          onChange={(e) =>
+                            updateLocalProfileField(
+                              profile.symbol,
+                              "trailingEntryOffsetPct",
+                              Math.max(0, Number(e.target.value) || 0)
+                            )
+                          }
+                          className="h-7 w-20 rounded border border-input bg-background px-1.5 text-right font-mono text-xs tabular-nums-data"
+                        />
+                      </TableCell>
+                      <TableCell data-label="Source">
+                        <Badge
+                          variant={profile.source === "sqlite" ? "long" : "outline"}
+                          className="font-mono text-[10px]"
+                        >
+                          {profile.source}
+                        </Badge>
+                      </TableCell>
+                      <TableCell data-label="Action" className="text-right">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={isSaving}
+                          data-testid={`btn-save-profile-${profile.symbol}`}
+                          onClick={() => handleSaveV3Profile(profile)}
+                        >
+                          {isSaving ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Save className="h-3 w-3" aria-hidden="true" />
+                          )}
+                          <span>Save</span>
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+            {profileNotice ? (
+              <div className="border-t border-border px-4 py-2 text-[11px] text-emerald-600 dark:text-emerald-400">
+                {profileNotice}
+              </div>
+            ) : null}
+          </CardContent>
+        </Card>
+      </div>
     </div>
   );
 }

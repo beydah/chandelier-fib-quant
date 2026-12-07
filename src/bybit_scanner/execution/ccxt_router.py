@@ -6,7 +6,7 @@ from contextlib import suppress
 from datetime import datetime, timezone
 import inspect
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 import uuid
 
 import ccxt
@@ -14,6 +14,7 @@ import ccxt.async_support as ccxt_async
 
 from bybit_scanner.core import config as core_config
 from bybit_scanner.core import database as db
+from bybit_scanner.core.events import get_event_bus
 from bybit_scanner.domain.schemas import (
     ExecutionStatusResponse,
     FlattenPositionsRequest,
@@ -35,6 +36,7 @@ from bybit_scanner.execution.profiles import (
 from bybit_scanner.execution.risk_guard import (
     RiskGuard,
     RiskViolationError,
+    _has_valid_credentials,
     resolve_risk_config,
 )
 
@@ -210,6 +212,167 @@ class MultiExchangeOrderRouter:
             created_at=order_row["created_at"],
         )
 
+    @staticmethod
+    def _publish_order_event(response: OrderExecutionResponse) -> None:
+        """Emit order_filled or order_submitted onto the process EventBus."""
+        norm_status = str(response.status or "").strip().lower()
+        event_name = "order_filled" if norm_status in ("filled", "closed") else "order_submitted"
+        with suppress(Exception):
+            get_event_bus().publish(event_name, response.model_dump())
+
+    @staticmethod
+    def _publish_flatten_event(
+        *,
+        mode: str,
+        exchange: Optional[str],
+        market_type: Optional[str],
+        symbol: Optional[str],
+        closed_items: List[Dict[str, Any]],
+    ) -> None:
+        """Emit positions_flattened onto the process EventBus when positions were closed."""
+        if not closed_items:
+            return
+        with suppress(Exception):
+            get_event_bus().publish(
+                "positions_flattened",
+                {
+                    "mode": mode,
+                    "exchange": exchange,
+                    "market_type": market_type,
+                    "symbol": symbol,
+                    "closed_count": len(closed_items),
+                    "closed_positions": closed_items,
+                },
+            )
+
+    @staticmethod
+    async def _call_exchange_list_fn(fn: Any, *args: Any) -> List[Dict[str, Any]]:
+        """Invoke an async or sync CCXT list method safely and normalize dict entries."""
+        res = fn(*args)
+        if inspect.isawaitable(res):
+            res = await res
+        if isinstance(res, list):
+            return [item for item in res if isinstance(item, dict)]
+        return []
+
+    async def fetch_remote_state(
+        self,
+        exchange_id: str,
+        market_type: str = "swap",
+        symbols: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Fetch live open/closed orders, positions, and balances for reconciliation."""
+        profile = resolve_exchange_profile(exchange_id)
+        norm_market = "spot" if str(market_type or "swap").strip().lower() == "spot" else "swap"
+        ccxt_exchange_id = profile.ccxt_id_for(norm_market)
+        creds = core_config.get_exchange_credentials(ccxt_exchange_id)
+        if not _has_valid_credentials(profile.exchange, creds) and ccxt_exchange_id != profile.exchange:
+            creds = core_config.get_exchange_credentials(profile.exchange)
+
+        fetched_at = datetime.now(timezone.utc).isoformat()
+        if not _has_valid_credentials(profile.exchange, creds):
+            return {
+                "exchange": profile.exchange,
+                "ccxt_exchange_id": ccxt_exchange_id,
+                "market_type": norm_market,
+                "configured": False,
+                "symbols": [],
+                "open_orders": [],
+                "closed_orders": [],
+                "positions": [],
+                "balances": {},
+                "fetched_at": fetched_at,
+            }
+
+        ccxt_symbols: List[str] = []
+        seen_symbols: set[str] = set()
+        for sym in symbols or ():
+            if not sym:
+                continue
+            ccxt_sym = to_ccxt_symbol(str(sym), market_type=norm_market, quote=profile.default_quote)
+            if ccxt_sym not in seen_symbols:
+                seen_symbols.add(ccxt_sym)
+                ccxt_symbols.append(ccxt_sym)
+
+        open_orders: List[Dict[str, Any]] = []
+        closed_orders: List[Dict[str, Any]] = []
+        positions: List[Dict[str, Any]] = []
+        balances: Dict[str, Any] = {}
+        client: Any = None
+
+        try:
+            client = await self._build_client(
+                ccxt_exchange_id=ccxt_exchange_id,
+                market_type=norm_market,
+                profile=profile,
+                credentials=creds,
+            )
+            if hasattr(client, "load_markets"):
+                load_res = client.load_markets()
+                if inspect.isawaitable(load_res):
+                    await load_res
+
+            if hasattr(client, "fetch_open_orders"):
+                if ccxt_symbols:
+                    for ccxt_sym in ccxt_symbols:
+                        with suppress(Exception):
+                            open_orders.extend(
+                                await self._call_exchange_list_fn(client.fetch_open_orders, ccxt_sym)
+                            )
+                else:
+                    with suppress(Exception):
+                        open_orders.extend(await self._call_exchange_list_fn(client.fetch_open_orders))
+
+            if hasattr(client, "fetch_closed_orders"):
+                if ccxt_symbols:
+                    for ccxt_sym in ccxt_symbols:
+                        with suppress(Exception):
+                            closed_orders.extend(
+                                await self._call_exchange_list_fn(client.fetch_closed_orders, ccxt_sym)
+                            )
+                else:
+                    with suppress(Exception):
+                        closed_orders.extend(await self._call_exchange_list_fn(client.fetch_closed_orders))
+
+            if norm_market == "swap" and hasattr(client, "fetch_positions"):
+                fetched_pos = False
+                if ccxt_symbols:
+                    try:
+                        positions.extend(
+                            await self._call_exchange_list_fn(client.fetch_positions, ccxt_symbols)
+                        )
+                        fetched_pos = True
+                    except TypeError:
+                        fetched_pos = False
+                    except Exception:
+                        fetched_pos = True
+                if not fetched_pos:
+                    with suppress(Exception):
+                        positions.extend(await self._call_exchange_list_fn(client.fetch_positions))
+
+            if hasattr(client, "fetch_balance"):
+                with suppress(Exception):
+                    bal_res = client.fetch_balance()
+                    if inspect.isawaitable(bal_res):
+                        bal_res = await bal_res
+                    if isinstance(bal_res, dict):
+                        balances = bal_res
+
+            return {
+                "exchange": profile.exchange,
+                "ccxt_exchange_id": ccxt_exchange_id,
+                "market_type": norm_market,
+                "configured": True,
+                "symbols": ccxt_symbols,
+                "open_orders": open_orders,
+                "closed_orders": closed_orders,
+                "positions": positions,
+                "balances": balances,
+                "fetched_at": datetime.now(timezone.utc).isoformat(),
+            }
+        finally:
+            await self._close_client(client)
+
     async def execute_order(self, request: OrderExecutionRequest) -> OrderExecutionResponse:
         """Validate, size, and execute an order idempotently in paper or live mode."""
         risk_cfg = resolve_risk_config()
@@ -241,7 +404,7 @@ class MultiExchangeOrderRouter:
         )
 
         if mode == "paper":
-            return self._paper_ledger.execute_order(
+            response = self._paper_ledger.execute_order(
                 request=request,
                 profile=profile,
                 compact_symbol=compact_symbol,
@@ -249,6 +412,8 @@ class MultiExchangeOrderRouter:
                 client_order_id=client_order_id,
                 evaluation=evaluation,
             )
+            self._publish_order_event(response)
+            return response
 
         return await self._execute_live_order(
             request=request,
@@ -483,7 +648,9 @@ class MultiExchangeOrderRouter:
                 if warnings
                 else f"Live order routed via CCXT ({ccxt_exchange_id})."
             )
-            return self._order_dict_to_response(saved, idempotent_replay=False, message=msg)
+            response = self._order_dict_to_response(saved, idempotent_replay=False, message=msg)
+            self._publish_order_event(response)
+            return response
         finally:
             await self._close_client(client)
 
@@ -609,12 +776,20 @@ class MultiExchangeOrderRouter:
         norm_symbol = normalize_compact_symbol(req.symbol) if req.symbol else None
 
         if mode == "paper":
-            return self._paper_ledger.flatten_positions(
+            closed_items = self._paper_ledger.flatten_positions(
                 exchange=norm_exchange,
                 market_type=req.market_type,
                 symbol=norm_symbol,
                 exit_price=req.exit_price,
             )
+            self._publish_flatten_event(
+                mode="paper",
+                exchange=norm_exchange,
+                market_type=req.market_type,
+                symbol=norm_symbol,
+                closed_items=closed_items,
+            )
+            return closed_items
 
         if mode != "live":
             raise RiskViolationError(f"Unsupported execution mode: {mode!r}.")
@@ -707,6 +882,13 @@ class MultiExchangeOrderRouter:
             finally:
                 await self._close_client(client)
 
+        self._publish_flatten_event(
+            mode="live",
+            exchange=norm_exchange,
+            market_type=req.market_type,
+            symbol=norm_symbol,
+            closed_items=closed_items,
+        )
         return closed_items
 
     def get_status(self) -> ExecutionStatusResponse:

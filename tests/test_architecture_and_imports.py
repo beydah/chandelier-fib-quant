@@ -74,7 +74,7 @@ def test_fresh_subprocess_mcp_import_and_cli_walk_forward(tmp_path: Path) -> Non
             (
                 "import asyncio, bybit_scanner.interfaces.mcp.server as s; "
                 "tools = asyncio.run(s.mcp.list_tools()); "
-                "assert len(tools) == 17, f'Expected 17 tools, got {len(tools)}'"
+                "assert len(tools) == 19, f'Expected 19 tools, got {len(tools)}'"
             ),
         ],
         cwd=REPO_ROOT,

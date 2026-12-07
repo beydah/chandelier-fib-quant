@@ -1,4 +1,4 @@
-"""Tests for FastAPI health/metrics/23 v1 routes (incl. SSE & execution), Gemini, and all 17 MCP tools."""
+"""Tests for FastAPI health/metrics/v1 routes (incl. SSE & execution), Gemini, and all 19 MCP tools."""
 
 import json
 from types import SimpleNamespace
@@ -110,7 +110,7 @@ def test_all_23_api_v1_routes(monkeypatch: pytest.MonkeyPatch) -> None:
         # 2. GET /api/v1/telemetry
         r_tel = client.get("/api/v1/telemetry")
         assert r_tel.status_code == 200
-        assert len(r_tel.json()["metrics"]) == 13
+        assert len(r_tel.json()["metrics"]) == 16
 
         # 3. POST /api/v1/scanner/start
         r_start = client.post("/api/v1/scanner/start")
@@ -373,7 +373,7 @@ def test_gemini_deterministic_fallback_and_mocked_interactions(monkeypatch: pyte
     assert mock_client.interactions.create.call_count == 1
 
 
-async def test_mcp_lists_and_invokes_all_17_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_mcp_lists_and_invokes_all_19_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     closes, highs, lows = build_long_hh_lh_hh_series()
     klines_payload = {
         "timestamps": [1_700_000_000_000 + i * 900_000 for i in range(len(closes))],
@@ -439,6 +439,8 @@ async def test_mcp_lists_and_invokes_all_17_tools(monkeypatch: pytest.MonkeyPatc
         "execute_signal_order",
         "get_execution_ledger",
         "flatten_execution_positions",
+        "reconcile_execution_state",
+        "get_v3_symbol_profiles",
     }
     assert tool_names == expected_names
 
@@ -497,6 +499,8 @@ async def test_mcp_lists_and_invokes_all_17_tools(monkeypatch: pytest.MonkeyPatc
         ),
         ("get_execution_ledger", {"limit": 10, "position_status": "OPEN"}),
         ("flatten_execution_positions", {"symbol": "BTCUSDT", "exit_price": 96000.0}),
+        ("reconcile_execution_state", {"mode": "paper", "dry_run": True}),
+        ("get_v3_symbol_profiles", {}),
     ]
 
     for name, args in invocations:

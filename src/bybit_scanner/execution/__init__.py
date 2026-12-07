@@ -19,6 +19,11 @@ from bybit_scanner.execution.profiles import (
     resolve_exchange_profile,
     to_ccxt_symbol,
 )
+from bybit_scanner.execution.reconciler import (
+    OrderReconciliationService,
+    get_reconciliation_service,
+    reset_reconciliation_service,
+)
 from bybit_scanner.execution.risk_guard import (
     RiskEvaluation,
     RiskGuard,
@@ -31,6 +36,7 @@ __all__ = [
     "ExchangeProfile",
     "FEATURED_EXCHANGE_PROFILES",
     "MultiExchangeOrderRouter",
+    "OrderReconciliationService",
     "PaperLedger",
     "RiskEvaluation",
     "RiskGuard",
@@ -38,10 +44,12 @@ __all__ = [
     "RuntimeRiskConfig",
     "build_position_key",
     "get_execution_router",
+    "get_reconciliation_service",
     "list_featured_profiles",
     "list_supported_ccxt_exchanges",
     "normalize_compact_symbol",
     "reset_execution_router",
+    "reset_reconciliation_service",
     "resolve_exchange_profile",
     "resolve_order_side",
     "resolve_risk_config",

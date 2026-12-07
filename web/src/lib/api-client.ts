@@ -6,8 +6,13 @@ import {
   cancelOfflineExecutionOrder,
   flattenOfflineExecutionPositions,
   GEMINI_CONFLUENCE_BY_SYMBOL,
+  getOfflineReconciliationStatus,
+  getOfflineV3Profiles,
   INITIAL_CONTROL_PLANE_SNAPSHOT,
   INITIAL_EXECUTION_STATUS,
+  INITIAL_PRIVATE_STREAM_STATUS,
+  runOfflineReconciliation,
+  updateOfflineV3Profile,
 } from "./demo-data";
 import type {
   BacktestEquityPoint,
@@ -27,6 +32,8 @@ import type {
   FibLevels,
   FlattenPositionsRequestPayload,
   GeminiConfluenceAssessment,
+  PrivateStreamStatus,
+  ReconciliationStatus,
   ScannerSettings,
   ScannerSignal,
   ScannerStatus,
@@ -35,6 +42,7 @@ import type {
   StreamStatus,
   SymbolTicker,
   TelemetrySnapshot,
+  V3SymbolProfile,
   WalkForwardFold,
   WalkForwardFoldMetrics,
   WalkForwardPeriodPlateauStat,
@@ -1282,4 +1290,245 @@ export async function flattenExecutionPositions(
     closedPositions,
     dataSource: "snapshot",
   };
+}
+
+function normalizePrivateStreamStatus(raw: AnyRecord | null): PrivateStreamStatus {
+  const fallback = INITIAL_PRIVATE_STREAM_STATUS;
+  if (!raw) return fallback;
+
+  let state: PrivateStreamStatus["state"] = fallback.state;
+  if (
+    raw.state === "CONNECTED" ||
+    raw.state === "RECONNECTING" ||
+    raw.state === "DISCONNECTED"
+  ) {
+    state = raw.state;
+  } else if (typeof raw.connected === "boolean") {
+    state = raw.connected ? "CONNECTED" : "DISCONNECTED";
+  }
+
+  const topics = Array.isArray(raw.subscribedTopics ?? raw.topics)
+    ? ((raw.subscribedTopics ?? raw.topics) as string[])
+    : fallback.subscribedTopics;
+
+  return {
+    dataSource: raw.dataSource === "snapshot" ? "snapshot" : "live",
+    connected: asBool(raw.connected, fallback.connected),
+    authenticated: asBool(raw.authenticated, fallback.authenticated),
+    credentialsConfigured: asBool(
+      raw.credentialsConfigured ?? raw.credentials_configured,
+      fallback.credentialsConfigured
+    ),
+    testnet: asBool(raw.testnet, fallback.testnet),
+    state,
+    endpoint: asStr(raw.endpoint ?? raw.ws_url, fallback.endpoint),
+    protocol: asStr(raw.protocol, fallback.protocol),
+    subscribedTopics: topics,
+    heartbeatIntervalSec: asNum(
+      raw.heartbeatIntervalSec ?? raw.heartbeat_interval_sec,
+      fallback.heartbeatIntervalSec
+    ),
+    lastPongAgoSec: asNum(
+      raw.lastPongAgoSec ?? raw.last_pong_ago_sec,
+      fallback.lastPongAgoSec
+    ),
+    pongRttMs: asNum(raw.pongRttMs ?? raw.pong_rtt_ms, fallback.pongRttMs),
+    reconnects: asNum(raw.reconnects, fallback.reconnects),
+    messagesReceived: asNum(
+      raw.messagesReceived ?? raw.messages_received,
+      fallback.messagesReceived
+    ),
+    eventsPublished: asNum(
+      raw.eventsPublished ?? raw.events_published,
+      fallback.eventsPublished
+    ),
+    fillsReceived: asNum(
+      raw.fillsReceived ?? raw.fills_received,
+      fallback.fillsReceived
+    ),
+    stopsTriggered: asNum(
+      raw.stopsTriggered ?? raw.stops_triggered,
+      fallback.stopsTriggered
+    ),
+    updatesReceived: asNum(
+      raw.updatesReceived ?? raw.updates_received,
+      fallback.updatesReceived
+    ),
+    dedupDropped: asNum(
+      raw.dedupDropped ?? raw.dedup_dropped,
+      fallback.dedupDropped
+    ),
+    ordersMatched: asNum(
+      raw.ordersMatched ?? raw.orders_matched,
+      fallback.ordersMatched
+    ),
+    lastMessageAt:
+      typeof (raw.lastMessageAt ?? raw.last_message_at) === "string"
+        ? String(raw.lastMessageAt ?? raw.last_message_at)
+        : null,
+    lastError:
+      typeof (raw.lastError ?? raw.last_error) === "string"
+        ? String(raw.lastError ?? raw.last_error)
+        : null,
+  };
+}
+
+export async function fetchPrivateStreamStatus(): Promise<PrivateStreamStatus> {
+  const response = await fetchJson<AnyRecord>("/api/v1/execution/private-stream");
+  return normalizePrivateStreamStatus(response);
+}
+
+export async function controlPrivateStream(
+  action: "start" | "stop" | "status"
+): Promise<PrivateStreamStatus> {
+  const response = await fetchJson<AnyRecord>(
+    `/api/v1/execution/private-stream/${encodeURIComponent(action)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    }
+  );
+  return normalizePrivateStreamStatus(response);
+}
+
+function normalizeReconciliationStatus(raw: AnyRecord | null): ReconciliationStatus {
+  const fallback = getOfflineReconciliationStatus();
+  if (!raw) return fallback;
+  const totals =
+    raw.totals && typeof raw.totals === "object"
+      ? (raw.totals as AnyRecord)
+      : raw.counts && typeof raw.counts === "object"
+      ? (raw.counts as AnyRecord)
+      : raw;
+  return {
+    dataSource: raw.dataSource === "snapshot" ? "snapshot" : "live",
+    status: asStr(raw.status, "ok"),
+    running: asBool(raw.running, fallback.running),
+    intervalSeconds: asNum(
+      raw.intervalSeconds ?? raw.interval_seconds,
+      fallback.intervalSeconds
+    ),
+    lastRunAt:
+      typeof (raw.lastRunAt ?? raw.last_run_at ?? raw.checked_at) === "string"
+        ? String(raw.lastRunAt ?? raw.last_run_at ?? raw.checked_at)
+        : fallback.lastRunAt,
+    totalRuns: asNum(
+      raw.totalRuns ?? raw.total_runs ?? raw.runs_total,
+      fallback.totalRuns
+    ),
+    matched: asNum(
+      raw.matched ?? totals.matched ?? totals.MATCHED,
+      fallback.matched
+    ),
+    externalFills: asNum(
+      raw.externalFills ??
+        raw.external_fills ??
+        totals.external_fills ??
+        totals.EXTERNAL_FILL,
+      fallback.externalFills
+    ),
+    orphanCanceled: asNum(
+      raw.orphanCanceled ??
+        raw.orphan_canceled ??
+        totals.orphan_canceled ??
+        totals.ORPHAN_CANCELED,
+      fallback.orphanCanceled
+    ),
+    driftHealed: asNum(
+      raw.driftHealed ??
+        raw.drift_healed ??
+        totals.drift_healed ??
+        totals.DRIFT_HEALED,
+      fallback.driftHealed
+    ),
+    lastError:
+      typeof (raw.lastError ?? raw.last_error) === "string"
+        ? String(raw.lastError ?? raw.last_error)
+        : null,
+  };
+}
+
+export async function fetchReconciliationStatus(): Promise<ReconciliationStatus> {
+  const response = await fetchJson<AnyRecord>("/api/v1/execution/reconcile/status");
+  if (!response) return getOfflineReconciliationStatus();
+  return normalizeReconciliationStatus(response);
+}
+
+export async function triggerExecutionReconcile(): Promise<ReconciliationStatus> {
+  const response = await fetchJson<AnyRecord>(
+    "/api/v1/execution/reconcile",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    },
+    6000
+  );
+  if (!response) return runOfflineReconciliation();
+  return normalizeReconciliationStatus(response);
+}
+
+function normalizeV3Profile(raw: AnyRecord): V3SymbolProfile {
+  return {
+    symbol: asStr(raw.symbol, "BTCUSDT").toUpperCase(),
+    chandelierAtrMult: asNum(
+      raw.chandelierAtrMult ?? raw.chandelier_atr_mult,
+      3.0
+    ),
+    breakevenR: asNum(raw.breakevenR ?? raw.breakeven_r, 1.25),
+    trailingEntryOffsetPct: asNum(
+      raw.trailingEntryOffsetPct ?? raw.trailing_entry_offset_pct,
+      0.003
+    ),
+    source: asStr(raw.source, "default"),
+  };
+}
+
+export async function fetchV3SymbolProfiles(): Promise<V3SymbolProfile[]> {
+  const response = await fetchJson<AnyRecord>("/api/v1/strategy/v3-profiles");
+  if (!response) {
+    return getOfflineV3Profiles();
+  }
+  const rawList = Array.isArray(response.profiles)
+    ? (response.profiles as AnyRecord[])
+    : Array.isArray(response)
+    ? (response as unknown as AnyRecord[])
+    : null;
+  if (!rawList || rawList.length === 0) {
+    return getOfflineV3Profiles();
+  }
+  return rawList
+    .map(normalizeV3Profile)
+    .filter((profile) => profile.symbol !== "DEFAULT");
+}
+
+export async function updateV3SymbolProfile(
+  symbol: string,
+  patch: Partial<V3SymbolProfile>
+): Promise<V3SymbolProfile> {
+  const snakePayload: Record<string, unknown> = {};
+  if (patch.breakevenR !== undefined) snakePayload.breakeven_r = patch.breakevenR;
+  if (patch.chandelierAtrMult !== undefined) {
+    snakePayload.chandelier_atr_mult = patch.chandelierAtrMult;
+  }
+  if (patch.trailingEntryOffsetPct !== undefined) {
+    snakePayload.trailing_entry_offset_pct = patch.trailingEntryOffsetPct;
+  }
+
+  const response = await fetchJson<AnyRecord>(
+    `/api/v1/strategy/v3-profiles/${encodeURIComponent(symbol.trim().toUpperCase())}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(snakePayload),
+    }
+  );
+  if (response && response.profile && typeof response.profile === "object") {
+    return normalizeV3Profile(response.profile as AnyRecord);
+  }
+  if (response && typeof response.symbol === "string") {
+    return normalizeV3Profile(response);
+  }
+  return updateOfflineV3Profile(symbol, patch);
 }

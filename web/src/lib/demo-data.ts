@@ -11,12 +11,16 @@ import type {
   ExecutionOrderRequestPayload,
   ExecutionPosition,
   ExecutionStatus,
+  ExecutionStreamEvent,
   FlattenPositionsRequestPayload,
   GeminiConfluenceAssessment,
   InspectorSnapshot,
+  PrivateStreamStatus,
+  ReconciliationStatus,
   ScannerSignal,
   StrategyVersion,
   SymbolTicker,
+  V3SymbolProfile,
   WalkForwardFold,
   WalkForwardPeriodPlateauStat,
   WalkForwardRequestPayload,
@@ -1908,4 +1912,180 @@ export function flattenOfflineExecutionPositions(
   };
 
   return toClose;
+}
+
+export const INITIAL_PRIVATE_STREAM_STATUS: PrivateStreamStatus = {
+  dataSource: "snapshot",
+  connected: false,
+  authenticated: false,
+  credentialsConfigured: false,
+  testnet: true,
+  state: "DISCONNECTED",
+  endpoint: "wss://stream-testnet.bybit.com/v5/private",
+  protocol: "Bybit V5 Private WS",
+  subscribedTopics: ["order", "execution"],
+  heartbeatIntervalSec: 20,
+  lastPongAgoSec: 0,
+  pongRttMs: 0,
+  reconnects: 0,
+  messagesReceived: 0,
+  eventsPublished: 0,
+  fillsReceived: 0,
+  stopsTriggered: 0,
+  updatesReceived: 0,
+  dedupDropped: 0,
+  ordersMatched: 0,
+  lastMessageAt: null,
+  lastError: null,
+};
+
+export const INITIAL_RECONCILIATION_STATUS: ReconciliationStatus = {
+  dataSource: "snapshot",
+  status: "ok",
+  running: true,
+  intervalSeconds: 30,
+  lastRunAt: "2026-12-06T14:31:45Z",
+  totalRuns: 14,
+  matched: INITIAL_OPEN_POSITIONS.length,
+  externalFills: 0,
+  orphanCanceled: 0,
+  driftHealed: 0,
+  lastError: null,
+};
+
+export const INITIAL_EXECUTION_STREAM_EVENTS: ExecutionStreamEvent[] = [
+  {
+    id: "evt-fill-btc-01",
+    eventType: "order_filled",
+    symbol: "BTCUSDT",
+    orderId: "bybit-exec-99412",
+    clientOrderId: "bsb-paper-btc-01",
+    side: "buy",
+    orderStatus: "Filled",
+    stopOrderType: null,
+    execPrice: 96150.0,
+    execQty: 0.015,
+    closedPnl: null,
+    matchedOrder: true,
+    timestamp: "2026-12-06T14:18:10Z",
+    message: "Filled 0.015 BTCUSDT @ $96,150.00",
+  },
+  {
+    id: "evt-stop-eth-02",
+    eventType: "stop_triggered",
+    symbol: "ETHUSDT",
+    orderId: "bybit-sl-44210",
+    clientOrderId: "bsb-paper-eth-03",
+    side: "buy",
+    orderStatus: "Triggered",
+    stopOrderType: "StopLoss",
+    execPrice: 3495.0,
+    execQty: 0.2,
+    closedPnl: -11.0,
+    matchedOrder: true,
+    timestamp: "2026-12-06T14:12:04Z",
+    message: "StopLoss triggered for ETHUSDT @ $3,495.00",
+  },
+  {
+    id: "evt-recon-03",
+    eventType: "reconciliation_completed",
+    symbol: "ALL",
+    orderId: null,
+    clientOrderId: null,
+    side: null,
+    orderStatus: "ok",
+    stopOrderType: null,
+    execPrice: null,
+    execQty: null,
+    closedPnl: null,
+    matchedOrder: false,
+    timestamp: "2026-12-06T14:31:45Z",
+    message: "Matched 2 positions · 0 external fills · 0 orphan canceled · 0 drift healed",
+  },
+];
+
+export const INITIAL_V3_SYMBOL_PROFILES: V3SymbolProfile[] = [
+  {
+    symbol: "BTCUSDT",
+    chandelierAtrMult: 3.8,
+    breakevenR: 1.2,
+    trailingEntryOffsetPct: 0.003,
+    source: "default",
+  },
+  {
+    symbol: "ETHUSDT",
+    chandelierAtrMult: 2.5,
+    breakevenR: 1.5,
+    trailingEntryOffsetPct: 0.002,
+    source: "default",
+  },
+  {
+    symbol: "SOLUSDT",
+    chandelierAtrMult: 3.2,
+    breakevenR: 1.2,
+    trailingEntryOffsetPct: 0.005,
+    source: "default",
+  },
+];
+
+let offlineReconciliationState: ReconciliationStatus = {
+  ...INITIAL_RECONCILIATION_STATUS,
+};
+
+let offlineV3Profiles: V3SymbolProfile[] = INITIAL_V3_SYMBOL_PROFILES.map((p) => ({
+  ...p,
+}));
+
+export function getOfflineReconciliationStatus(): ReconciliationStatus {
+  return {
+    ...offlineReconciliationState,
+    matched: offlineExecutionStore.openPositions.length,
+  };
+}
+
+export function runOfflineReconciliation(): ReconciliationStatus {
+  offlineReconciliationState = {
+    ...offlineReconciliationState,
+    dataSource: "snapshot",
+    status: "ok",
+    lastRunAt: new Date().toISOString(),
+    totalRuns: offlineReconciliationState.totalRuns + 1,
+    matched: offlineExecutionStore.openPositions.length,
+    externalFills: 0,
+    orphanCanceled: 0,
+    driftHealed: 0,
+    lastError: null,
+  };
+  return { ...offlineReconciliationState };
+}
+
+export function getOfflineV3Profiles(): V3SymbolProfile[] {
+  return offlineV3Profiles.map((p) => ({ ...p }));
+}
+
+export function updateOfflineV3Profile(
+  symbol: string,
+  patch: Partial<V3SymbolProfile>
+): V3SymbolProfile {
+  const clean = symbol.trim().toUpperCase();
+  const idx = offlineV3Profiles.findIndex((p) => p.symbol === clean);
+  const base =
+    idx >= 0
+      ? offlineV3Profiles[idx]
+      : {
+          ...INITIAL_V3_SYMBOL_PROFILES[0],
+          symbol: clean,
+        };
+  const updated: V3SymbolProfile = {
+    ...base,
+    ...patch,
+    symbol: clean,
+    source: "sqlite",
+  };
+  if (idx >= 0) {
+    offlineV3Profiles[idx] = updated;
+  } else {
+    offlineV3Profiles = [...offlineV3Profiles, updated];
+  }
+  return updated;
 }
