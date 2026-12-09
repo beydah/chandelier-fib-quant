@@ -1,4 +1,4 @@
-# Bybit Scanner Bot
+# Bybit Trading Bot
 
 <div align="left">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3b82f6?style=flat-square" alt="Python 3.11+">
@@ -15,9 +15,11 @@ Keyless-capable **Bybit V5 Linear Perpetual Futures** ZigZag-Fibonacci `v1`/`v2`
 
 ---
 
-## Live Control Plane Showcase
+## Product showcase
 
-![Bybit Scanner Bot Control Plane Walkthrough](../assets/showcase/scanner-showcase.gif)
+![Bybit Trading Bot demo: market chart, strategy checklist, and simulation controls](../assets/showcase/scanner-showcase.gif)
+
+The animation uses synthetic market data.
 
 <table>
   <tr>
