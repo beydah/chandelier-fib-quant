@@ -124,5 +124,10 @@ def test_showcase_assets_present_and_gif_valid() -> None:
     assert gif_path.is_file()
     assert gif_path.stat().st_size < 8 * 1024 * 1024
     with Image.open(gif_path) as gif_img:
-        n_frames = getattr(gif_img, "n_frames", 1)
-    assert n_frames >= 180
+        assert gif_img.format == "GIF"
+        assert gif_img.is_animated
+        duration_ms = 0
+        for index in range(gif_img.n_frames):
+            gif_img.seek(index)
+            duration_ms += gif_img.info.get("duration", 0)
+    assert duration_ms >= 6_000
